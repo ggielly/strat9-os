@@ -1,0 +1,1259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Strat9 s9vm Host Client</title>
+<link rel="icon" href="data:,">
+<style>
+:root{--bg:#f4f6f8;--panel:#fff;--line:#d2d4d8;--line-soft:#e6e8eb;--text:#1b1f2a;--muted:#5d6579;--accent:#0f6cbd;--accent-dark:#0b5a9d;--accent-soft:#e7f1fb;--ok:#1a7f4b;--ok-bg:#e4f4ea;--bad:#c4302d;--bad-bg:#fbe7e6;--warn:#9a6400;--warn-bg:#fdf1dc;--header:#1b2a38;--header-line:#2d4255;color-scheme:light}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{font:14px/1.45 system-ui,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text)}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+[hidden]{display:none!important}
+.ico{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.3;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.muted{color:var(--muted)}
+.mono,pre,textarea{font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
+
+/* header */
+.esx-header{height:56px;flex:none;display:flex;align-items:center;gap:14px;padding:0 16px;background:var(--header);color:#fff;border-bottom:1px solid var(--header-line)}
+.hdr-btn{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border:1px solid transparent;border-radius:3px;background:transparent;color:#dbe5ee}
+.hdr-btn:hover{background:#27405a;border-color:#3c5a78}
+.hdr-btn[aria-disabled="true"]{color:#8ea1b4;cursor:not-allowed}
+.hdr-btn[aria-disabled="true"]:hover{background:transparent;border-color:transparent}
+.hamburger{display:none;font-size:18px}
+.brand{display:flex;align-items:baseline;gap:8px;white-space:nowrap}
+.brand-name{font-size:18px;font-weight:700;letter-spacing:.01em}
+.brand-sub{font-size:13px;color:#a9bdd0}
+.hdr-search{flex:1;max-width:360px}
+.hdr-search input{width:100%;height:32px;padding:0 10px;border:1px solid #3c5a78;border-radius:3px;background:#253a4e;color:#dbe5ee}
+.hdr-search input::placeholder{color:#8ea1b4}
+.hdr-search input:disabled{opacity:.85;cursor:not-allowed}
+.hdr-actions{margin-left:auto;display:flex;align-items:center;gap:4px}
+.avatar{width:24px;height:24px;border-radius:50%;display:inline-grid;place-items:center;background:var(--accent);color:#fff;font-size:12px;font-weight:700}
+.user-btn{width:auto;padding:0 8px;gap:8px}
+
+/* shell / sidebar */
+#app{height:100vh;display:flex;flex-direction:column}
+.shell{flex:1;display:flex;min-height:0}
+.sidebar{width:256px;flex:none;background:var(--panel);border-right:1px solid var(--line);overflow:auto;display:flex;flex-direction:column;z-index:400}
+.sidebar nav{flex:1;display:flex;flex-direction:column;padding:10px 0 12px}
+.nav-title{padding:4px 16px 10px;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.nav-group-items{display:flex;flex-direction:column}
+.nav-group-head{display:flex;align-items:center;gap:6px;width:100%;padding:7px 12px;border:0;background:none;text-align:left;font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:#3d4553}
+.nav-group-head:hover{background:#f2f5f9}
+.nav-group-head .chev{display:inline-block;width:10px;color:var(--muted);transition:transform .15s;font-size:10px}
+.nav-group-head[aria-expanded="false"] .chev{transform:rotate(-90deg)}
+.nav-group .nav-group-items{padding-left:12px}
+.nav-group>.nav-group-items{padding-left:0}
+.nav-subhead{padding:6px 16px 2px 26px;font-size:11px;font-weight:600;color:#7a8291}
+.nav-item{display:flex;align-items:center;gap:8px;width:100%;padding:7px 14px 7px 22px;border:0;border-left:3px solid transparent;background:none;text-align:left;color:#2b3340;text-decoration:none;font-size:13px}
+.nav-item:hover{background:#f2f5f9}
+.nav-item[aria-current="page"]{background:var(--accent-soft);border-left-color:var(--accent);color:var(--accent);font-weight:600}
+.nav-item[aria-disabled="true"]{color:#9aa0aa;cursor:not-allowed}
+.nav-item[aria-disabled="true"]:hover{background:none}
+.nav-group-head+.nav-group-items>.nav-item{padding-left:22px}
+.nav-group .nav-group .nav-item{padding-left:34px}
+.sidebar-foot{margin-top:auto;border-top:1px solid var(--line-soft);padding:10px 14px;display:grid;gap:8px;font-size:12px;color:var(--muted)}
+.status-line{display:flex;align-items:center;gap:6px}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--bad)}
+.dot.on{background:var(--ok)}
+.signout{display:inline-flex;align-items:center;gap:8px;border:0;background:none;padding:4px 0;color:var(--accent);font-weight:600;text-align:left}
+.signout:hover{text-decoration:underline}
+
+/* main */
+main{flex:1;min-width:0;overflow:auto;padding:20px 24px 32px}
+
+/* buttons */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 12px;border:1px solid #aeb3bb;border-radius:3px;background:#fff;color:var(--text);font-size:13px;white-space:nowrap}
+.btn:hover{border-color:var(--accent);color:var(--accent)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.primary:hover{background:var(--accent-dark);border-color:var(--accent-dark);color:#fff}
+.btn.danger{color:var(--bad)}
+.btn-sm{height:26px;padding:0 8px;font-size:12px}
+.btn:disabled,.btn[aria-disabled="true"]{color:#8a909b;background:#f0f2f4;border-color:var(--line);cursor:not-allowed}
+.btn.primary:disabled,.btn.primary[aria-disabled="true"]{color:#eef1f4;background:#9db8d1;border-color:#9db8d1}
+
+/* page bits */
+.page-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;flex-wrap:wrap}
+.title-with-badge{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+h1{font-size:20px;font-weight:600}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:16px;margin-bottom:16px;min-width:0}
+.card-title{font-size:14px;font-weight:600;margin-bottom:10px;color:#2b3340}
+.cards-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin-bottom:16px}
+.cards-grid .card{margin-bottom:0}
+.badge{display:inline-block;padding:2px 9px;border-radius:10px;font-size:12px;font-weight:600;background:#e9ecef;color:#4a5261}
+.badge.state-running{background:var(--ok-bg);color:var(--ok)}
+.badge.state-paused{background:var(--warn-bg);color:var(--warn)}
+.badge.state-failed{background:var(--bad-bg);color:var(--bad)}
+.badge.state-created{background:#e7f1fb;color:var(--accent)}
+.badge.state-stopped,.badge.state-unknown{background:#e9ecef;color:#5d6579}
+.tabs{display:flex;gap:0;border-bottom:1px solid var(--line);margin-bottom:16px;flex-wrap:wrap}
+.tab{padding:9px 16px;border:0;border-bottom:3px solid transparent;background:none;color:#4a5261;font-size:13px;margin-bottom:-1px}
+.tab:hover{color:var(--accent)}
+.tab.active{color:var(--accent);border-bottom-color:var(--accent);font-weight:600}
+.tab[aria-disabled="true"]{color:#9aa0aa;cursor:not-allowed}
+.tab[aria-disabled="true"]:hover{color:#9aa0aa}
+.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.toolbar .spacer{flex:1}
+.toolbar input[type="search"]{height:32px;min-width:180px;padding:0 10px;border:1px solid #aeb3bb;border-radius:3px;background:#fff}
+.toolbar input[type="search"]:focus{border-color:var(--accent)}
+.props{display:grid;grid-template-columns:1fr;gap:0}
+.props>div{display:grid;grid-template-columns:minmax(150px,220px) 1fr;gap:12px;padding:8px 0;border-bottom:1px solid var(--line-soft);align-items:baseline}
+.props>div:last-child{border-bottom:0}
+.props dt{color:var(--muted);font-size:12.5px}
+.props dd{font-size:13px;word-break:break-word}
+.props .na dt,.props .na dd{color:#9aa0aa}
+.na-note{font-style:italic}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.row label{font-size:13px;color:var(--muted)}
+.row select{height:32px;min-width:220px;padding:0 8px;border:1px solid #aeb3bb;border-radius:3px;background:#fff}
+.disabled-card{background:#fafbfc;color:#9aa0aa}
+
+/* tables */
+.table-wrap{overflow:auto;padding:0}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:8px 12px;border-bottom:1px solid var(--line-soft);white-space:nowrap}
+th{background:#f7f8fa;border-bottom:1px solid var(--line);color:#4a5261;font-weight:600;font-size:12px}
+tbody tr:hover{background:#f4f9fe}
+.col-check{width:36px}
+td.act{text-align:right}
+td.empty{text-align:center;color:var(--muted);padding:22px}
+.vm-link{color:var(--accent);text-decoration:none;font-weight:600}
+.vm-link:hover{text-decoration:underline}
+
+/* breadcrumbs */
+.crumbs{font-size:13px;color:var(--muted);margin-bottom:10px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.crumb-link{color:var(--accent);text-decoration:none}
+.crumb-link:hover{text-decoration:underline}
+
+/* console */
+.console-toolbar{margin-bottom:8px}
+.console-out{height:55vh;min-height:240px;overflow:auto;background:#0a0c10;color:#d6dae3;border:1px solid #000;border-radius:3px;padding:12px;white-space:pre-wrap;word-break:break-word}
+.console-form{display:flex;gap:8px;align-items:center;margin-top:10px}
+.console-form input{flex:1;height:32px;padding:0 10px;border:1px solid #aeb3bb;border-radius:3px;background:#fff}
+.console-form label{font-size:13px;color:var(--muted)}
+
+/* menus */
+.menu{position:fixed;z-index:1000;min-width:220px;max-width:calc(100vw - 8px);background:#fff;border:1px solid var(--line);border-radius:4px;padding:4px;box-shadow:0 8px 24px rgba(0,0,0,.22);display:flex;flex-direction:column;gap:1px}
+.menu-item{display:flex;align-items:center;gap:8px;width:100%;text-align:left;border:0;background:none;padding:6px 10px;border-radius:3px;white-space:nowrap;color:var(--text);font-size:13px}
+.menu-item:hover,.menu-item:focus-visible{background:var(--accent-soft);color:var(--accent);outline:none}
+.menu-item:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.menu-item[aria-disabled="true"]{color:#9aa0aa;cursor:not-allowed}
+.menu-item[aria-disabled="true"]:hover{background:none;color:#9aa0aa}
+.menu-item.danger{color:var(--bad)}
+.menu-item.danger:hover{background:var(--bad-bg);color:var(--bad)}
+.menu-item .chev{margin-left:auto;color:var(--muted);font-size:11px}
+.menu-item .ico{width:16px;text-align:center;flex:none}
+.menu-sep{height:1px;background:var(--line-soft);margin:4px 2px}
+
+/* toast */
+#toast{position:fixed;right:16px;bottom:16px;max-width:420px;background:#fff;border:1px solid var(--line);border-left:4px solid var(--ok);border-radius:4px;padding:10px 14px;box-shadow:0 4px 14px rgba(0,0,0,.16);z-index:1200}
+#toast.bad{border-left-color:var(--bad)}
+
+/* modal */
+.modal-backdrop{position:fixed;inset:0;background:rgba(15,20,28,.45);display:flex;align-items:flex-start;justify-content:center;padding:60px 16px 16px;z-index:900;overflow:auto}
+.modal{width:min(480px,100%);background:#fff;border:1px solid var(--line);border-radius:4px;box-shadow:0 12px 32px rgba(0,0,0,.28)}
+.modal-head{display:flex;align-items:center;justify-content:space-between;padding:14px 18px;border-bottom:1px solid var(--line-soft)}
+.modal-head h2{font-size:16px;font-weight:600}
+.modal-close{border:0;background:none;font-size:20px;line-height:1;color:var(--muted);padding:2px 6px}
+.modal-close:hover{color:var(--text)}
+.modal-body{padding:16px 18px;display:grid;gap:12px}
+.step-title{font-size:14px;font-weight:600;color:#2b3340}
+.field{display:grid;gap:4px}
+.field label{font-size:12.5px;color:#4a5261}
+.field input,.field select{height:32px;padding:0 9px;border:1px solid #aeb3bb;border-radius:3px;background:#fff;width:100%}
+.field input:disabled,.field select:disabled{background:#f0f2f4;color:#8a909b;border-color:var(--line);cursor:not-allowed}
+.modal-foot{display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;border-top:1px solid var(--line-soft)}
+
+/* login */
+#login{min-height:100vh;display:grid;place-items:center;background:#2f3640;padding:20px}
+.login-card{width:min(400px,100%);background:#fff;border-radius:4px;border:1px solid var(--line);box-shadow:0 12px 32px rgba(0,0,0,.3);padding:26px 28px;display:grid;gap:12px}
+.login-brand{font-size:20px;font-weight:700;color:#1b2a38}
+.login-brand span{font-size:13px;font-weight:400;color:var(--muted);display:block}
+#login label{font-size:12.5px;color:var(--muted)}
+#login input{height:34px;padding:0 10px;border:1px solid #aeb3bb;border-radius:3px;background:#fff}
+#login .btn{height:34px}
+.error{color:var(--bad);min-height:18px;font-size:13px}
+.warning{color:var(--warn);font-size:12.5px}
+
+@media(max-width:900px){
+.hamburger{display:inline-flex}
+.hdr-search{display:none}
+.sidebar{position:fixed;top:56px;bottom:0;left:0;transform:translateX(-100%);transition:transform .18s ease;box-shadow:6px 0 20px rgba(0,0,0,.2)}
+.sidebar.open{transform:none}
+main{padding:16px}
+.cards-grid{grid-template-columns:1fr}
+.props>div{grid-template-columns:1fr;gap:2px}
+}
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<symbol id="i-host" viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="4.5" rx="1"/><rect x="2" y="9" width="12" height="4.5" rx="1"/><path d="M4.5 4.75h.01M4.5 11.25h.01"/></symbol>
+<symbol id="i-vm" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="9" rx="1"/><path d="M6 14h4M8 11.5V14"/></symbol>
+<symbol id="i-storage" viewBox="0 0 16 16"><ellipse cx="8" cy="4" rx="5" ry="2"/><path d="M3 4v4c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8v4c0 1.1 2.2 2 5 2s5-.9 5-2V8"/></symbol>
+<symbol id="i-net" viewBox="0 0 16 16"><circle cx="3.5" cy="4" r="1.5"/><circle cx="12.5" cy="4" r="1.5"/><circle cx="8" cy="12" r="1.5"/><path d="M4.6 5.2L7 10.7M11.4 5.2L9 10.7M5 4h6"/></symbol>
+<symbol id="i-monitor" viewBox="0 0 16 16"><path d="M2 13V3M2 13h12M4.5 10l2.5-3 2.5 2 3.5-5"/></symbol>
+<symbol id="i-config" viewBox="0 0 16 16"><path d="M2 4h12M2 8h12M2 12h12"/><circle cx="5.5" cy="4" r="1.3"/><circle cx="10.5" cy="8" r="1.3"/><circle cx="6.5" cy="12" r="1.3"/></symbol>
+<symbol id="i-perm" viewBox="0 0 16 16"><rect x="3" y="7" width="10" height="6.5" rx="1"/><path d="M5.5 7V5a2.5 2.5 0 015 0v2"/></symbol>
+<symbol id="i-snap" viewBox="0 0 16 16"><rect x="2" y="4.5" width="12" height="8" rx="1"/><path d="M5.5 4.5l1-1.5h3l1 1.5"/><circle cx="8" cy="8.5" r="2"/></symbol>
+<symbol id="i-user" viewBox="0 0 16 16"><circle cx="8" cy="5" r="2.5"/><path d="M3 14c0-2.5 2.2-4 5-4s5 1.5 5 4"/></symbol>
+</svg>
+
+<form id="login" hidden>
+<div class="login-card">
+<div class="login-brand">Strat9 s9vm <span>Host Client</span></div>
+<p class="muted">Enter the access token. It is read from <code>/initfs/s9vm-webadmin.token</code>, or generated at boot and printed on the serial console as <code>[s9vm-webadmin] access token: …</code></p>
+<label for="token">Access token</label>
+<input id="token" type="password" placeholder="Access token" autocomplete="current-password" required>
+<button type="submit" class="btn primary">Sign in</button>
+<p id="login-error" class="error" role="alert"></p>
+<p class="warning">Warning: this server uses plain HTTP. Use only on a trusted network.</p>
+</div>
+</form>
+
+<div id="app" hidden>
+<header class="esx-header">
+<button type="button" id="nav-toggle" class="hdr-btn hamburger" aria-label="Toggle navigation" aria-controls="sidebar" aria-expanded="false">☰</button>
+<div class="brand"><span class="brand-name">Strat9 s9vm</span><span class="brand-sub">Host Client</span></div>
+<div class="hdr-search"><input id="inventory-search" type="search" placeholder="Search inventory" aria-label="Search inventory" disabled aria-disabled="true" title="Not implemented in s9vm-webadmin"></div>
+<div class="hdr-actions">
+<button type="button" class="hdr-btn" aria-label="Help" aria-disabled="true" title="Not implemented in s9vm-webadmin">?</button>
+<button type="button" class="hdr-btn" aria-label="Notifications" aria-disabled="true" title="Not implemented in s9vm-webadmin">🔔</button>
+<button type="button" id="user-btn" class="hdr-btn user-btn" aria-label="User menu"><span class="avatar" aria-hidden="true">S</span><span aria-hidden="true">▾</span></button>
+</div>
+</header>
+
+<div class="shell">
+<aside id="sidebar" class="sidebar">
+<nav aria-label="Navigator">
+<div class="nav-title">Navigator</div>
+
+<div class="nav-group" data-group="host">
+<button type="button" class="nav-group-head" aria-expanded="true" aria-controls="nav-host"><span class="chev" aria-hidden="true">▾</span>Host</button>
+<div class="nav-group-items" id="nav-host">
+<a class="nav-item" href="#host/summary"><svg class="ico" aria-hidden="true"><use href="#i-host"></use></svg>Summary</a>
+
+<div class="nav-group" data-group="host-monitor">
+<button type="button" class="nav-group-head" aria-expanded="true" aria-controls="nav-host-monitor"><span class="chev" aria-hidden="true">▾</span>Monitor</button>
+<div class="nav-group-items" id="nav-host-monitor">
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-monitor"></use></svg>Performance</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-monitor"></use></svg>System sensors</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-monitor"></use></svg>Events</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-monitor"></use></svg>Tasks</button>
+</div>
+</div>
+
+<div class="nav-group" data-group="host-configure">
+<button type="button" class="nav-group-head" aria-expanded="true" aria-controls="nav-host-configure"><span class="chev" aria-hidden="true">▾</span>Configure</button>
+<div class="nav-group-items" id="nav-host-configure">
+<div class="nav-subhead">System</div>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-config"></use></svg>Time Configuration</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-config"></use></svg>Certificate</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-config"></use></svg>Firewall</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-config"></use></svg>Networking stack</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-config"></use></svg>Services</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-config"></use></svg>Advanced settings</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-config"></use></svg>System swap</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-config"></use></svg>Power management</button>
+<div class="nav-subhead">Hardware</div>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-host"></use></svg>PCI devices</button>
+<div class="nav-subhead">Security &amp; Users</div>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-perm"></use></svg>Acceptance level</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-perm"></use></svg>Authentication</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-user"></use></svg>Users</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-perm"></use></svg>Roles</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-perm"></use></svg>Lockdown mode</button>
+<div class="nav-subhead">Virtual Machines</div>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-vm"></use></svg>Packages</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-vm"></use></svg>VM startup/shutdown</button>
+</div>
+</div>
+
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-perm"></use></svg>Permissions</button>
+</div>
+</div>
+
+<div class="nav-group" data-group="vms">
+<button type="button" class="nav-group-head" aria-expanded="true" aria-controls="nav-vms"><span class="chev" aria-hidden="true">▾</span>Virtual Machines</button>
+<div class="nav-group-items" id="nav-vms">
+<a class="nav-item" href="#vms"><svg class="ico" aria-hidden="true"><use href="#i-vm"></use></svg>Virtual Machines</a>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-snap"></use></svg>VM Snapshots</button>
+</div>
+</div>
+
+<div class="nav-group" data-group="storage">
+<button type="button" class="nav-group-head" aria-expanded="true" aria-controls="nav-storage"><span class="chev" aria-hidden="true">▾</span>Storage</button>
+<div class="nav-group-items" id="nav-storage">
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-storage"></use></svg>Datastores</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-storage"></use></svg>Storage Adapters</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-storage"></use></svg>Storage Devices</button>
+</div>
+</div>
+
+<div class="nav-group" data-group="networking">
+<button type="button" class="nav-group-head" aria-expanded="true" aria-controls="nav-networking"><span class="chev" aria-hidden="true">▾</span>Networking</button>
+<div class="nav-group-items" id="nav-networking">
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-net"></use></svg>Port Groups</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-net"></use></svg>Virtual Switches</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-net"></use></svg>Physical NICs</button>
+<button type="button" class="nav-item" aria-disabled="true" title="Not implemented in s9vm-webadmin"><svg class="ico" aria-hidden="true"><use href="#i-net"></use></svg>VMkernel NICs</button>
+</div>
+</div>
+</nav>
+<div class="sidebar-foot">
+<div class="status-line"><span class="dot" id="dot"></span><span id="conn">connecting</span></div>
+<button type="button" id="logout" class="signout"><span class="avatar" aria-hidden="true">S</span>Sign out</button>
+</div>
+</aside>
+
+<main>
+<section id="view-host" class="view">
+<div class="page-head">
+<div class="title-with-badge"><h1>Host</h1><span id="host-badge" class="badge state-unknown">Unknown</span></div>
+<button type="button" id="host-actions" class="btn">Actions ▾</button>
+</div>
+<div class="tabs" role="tablist" aria-label="Host">
+<button type="button" class="tab active" role="tab" aria-selected="true">Summary</button>
+<button type="button" class="tab" role="tab" aria-selected="false" aria-disabled="true" title="Not implemented in s9vm-webadmin">Monitor</button>
+<button type="button" class="tab" role="tab" aria-selected="false" aria-disabled="true" title="Not implemented in s9vm-webadmin">Configure</button>
+<button type="button" class="tab" role="tab" aria-selected="false" aria-disabled="true" title="Not implemented in s9vm-webadmin">Permissions</button>
+</div>
+<div class="cards-grid">
+<div class="card">
+<h2 class="card-title">Host Information</h2>
+<dl class="props">
+<div><dt>Hypervisor</dt><dd>Strat9 s9vm</dd></div>
+<div><dt>State</dt><dd id="host-state">Unknown</dd></div>
+<div><dt>Virtual Machines</dt><dd id="host-vmcount">-</dd></div>
+<div><dt>Total vCPUs</dt><dd id="host-vcpus">-</dd></div>
+<div><dt>Allocated Memory</dt><dd id="host-memory">-</dd></div>
+<div><dt>Daemon health</dt><dd id="host-health">Unknown</dd></div>
+<div class="na"><dt>Model</dt><dd class="na-note">Not available</dd></div>
+<div class="na"><dt>Processor Type</dt><dd class="na-note">Not available</dd></div>
+<div class="na"><dt>Logical Processors</dt><dd class="na-note">Not available</dd></div>
+<div class="na"><dt>NICs</dt><dd class="na-note">Not available</dd></div>
+<div class="na"><dt>Uptime</dt><dd class="na-note">Not available</dd></div>
+<div class="na"><dt>vCenter Server</dt><dd class="na-note">Not available</dd></div>
+<div class="na"><dt>Managed By</dt><dd class="na-note">Not available</dd></div>
+</dl>
+</div>
+<div class="card">
+<h2 class="card-title">Virtual Machines</h2>
+<dl class="props">
+<div><dt>Total</dt><dd id="host-vm-total">-</dd></div>
+<div><dt>Running</dt><dd id="host-vm-running">-</dd></div>
+<div><dt>Paused</dt><dd id="host-vm-paused">-</dd></div>
+<div><dt>Stopped</dt><dd id="host-vm-stopped">-</dd></div>
+</dl>
+</div>
+</div>
+<div class="cards-grid">
+<div class="card disabled-card">
+<h2 class="card-title">Recent Tasks</h2>
+<p class="muted">Not implemented in s9vm-webadmin</p>
+</div>
+<div class="card disabled-card">
+<h2 class="card-title">Recent Events</h2>
+<p class="muted">Not implemented in s9vm-webadmin</p>
+</div>
+</div>
+<div class="card">
+<h2 class="card-title">Virtual Machine Console</h2>
+<div class="row">
+<label for="host-console-vm">Virtual Machine</label>
+<select id="host-console-vm"><option value="">Select a virtual machine</option></select>
+<span id="host-console-state" class="muted">No virtual machine selected</span>
+<button type="button" id="host-console-launch" class="btn primary" disabled aria-disabled="true">Launch Console</button>
+</div>
+</div>
+</section>
+
+<section id="view-vms" class="view" hidden>
+<div class="page-head"><h1>Virtual Machines</h1></div>
+<div class="toolbar">
+<button type="button" id="btn-create-vm" class="btn primary">Create VM</button>
+<button type="button" id="vms-actions" class="btn">Actions ▾</button>
+<input id="vm-filter" type="search" placeholder="Filter" aria-label="Filter virtual machines">
+<span class="spacer"></span>
+<button type="button" class="btn" aria-disabled="true" title="Not implemented in s9vm-webadmin">Export ▾</button>
+<button type="button" class="btn" aria-disabled="true" title="Not implemented in s9vm-webadmin">Deploy OVF Template</button>
+<button type="button" class="btn" aria-disabled="true" title="Not implemented in s9vm-webadmin">Register VM</button>
+</div>
+<div class="card table-wrap">
+<table>
+<thead><tr>
+<th class="col-check"><input type="checkbox" id="check-all" aria-label="Select all virtual machines"></th>
+<th>Name</th><th>State</th><th>vCPUs</th><th>Memory</th><th>ID</th><th>Actions</th>
+</tr></thead>
+<tbody id="vms-body"></tbody>
+</table>
+</div>
+</section>
+
+<section id="view-vm" class="view" hidden>
+<div class="crumbs"><a class="crumb-link" href="#vms">Virtual Machines</a><span aria-hidden="true">/</span><span id="vm-crumb-name"></span></div>
+<div class="page-head">
+<div class="title-with-badge"><h1 id="vm-title-name">Virtual Machine</h1><span id="vm-title-state" class="badge"></span></div>
+<button type="button" id="vm-details-actions" class="btn">Actions ▾</button>
+</div>
+<div class="tabs" role="tablist" aria-label="Virtual Machine">
+<button type="button" id="vm-tab-summary" class="tab" role="tab" aria-selected="false" aria-controls="vm-panel-summary">Summary</button>
+<button type="button" class="tab" role="tab" aria-selected="false" aria-disabled="true" title="Not implemented in s9vm-webadmin">Monitor</button>
+<button type="button" class="tab" role="tab" aria-selected="false" aria-disabled="true" title="Not implemented in s9vm-webadmin">Snapshots</button>
+<button type="button" class="tab" role="tab" aria-selected="false" aria-disabled="true" title="Not implemented in s9vm-webadmin">Permissions</button>
+<button type="button" id="vm-tab-console" class="tab" role="tab" aria-selected="false" aria-controls="vm-panel-console">Console</button>
+</div>
+
+<div id="vm-panel-summary">
+<div class="card">
+<h2 class="card-title">Virtual Machine Details</h2>
+<dl class="props">
+<div><dt>Name</dt><dd id="vm-name">-</dd></div>
+<div><dt>Power Status</dt><dd id="vm-state">-</dd></div>
+<div><dt>ID</dt><dd id="vm-id">-</dd></div>
+<div><dt>vCPUs</dt><dd id="vm-vcpus">-</dd></div>
+<div><dt>Memory</dt><dd id="vm-memory">-</dd></div>
+<div class="na"><dt>Guest OS</dt><dd class="na-note">Not available</dd></div>
+<div class="na"><dt>Compatibility</dt><dd class="na-note">Not available</dd></div>
+<div class="na"><dt>DNS Name</dt><dd class="na-note">Not available</dd></div>
+<div class="na"><dt>IP Addresses</dt><dd class="na-note">Not available</dd></div>
+<div class="na"><dt>Host</dt><dd class="na-note">Not available</dd></div>
+<div class="na"><dt>Managed By</dt><dd class="na-note">Not available</dd></div>
+<div class="na"><dt>VMware Tools</dt><dd class="na-note">Not available</dd></div>
+<div class="na"><dt>Storage Policies</dt><dd class="na-note">Not available</dd></div>
+</dl>
+</div>
+</div>
+
+<div id="vm-panel-console" hidden>
+<div class="toolbar console-toolbar">
+<button type="button" class="btn" aria-disabled="true" title="Not implemented in s9vm-webadmin">Send Ctrl+Alt+Del</button>
+<button type="button" class="btn" aria-disabled="true" title="Not implemented in s9vm-webadmin">Reset</button>
+<button type="button" class="btn" aria-disabled="true" title="Not implemented in s9vm-webadmin">Full Screen</button>
+</div>
+<pre id="console-out" class="console-out" aria-live="polite"></pre>
+<form id="console-form" class="console-form">
+<label for="console-in">Input</label>
+<input id="console-in" class="mono" autocomplete="off" autocapitalize="off" spellcheck="false">
+<button type="submit" class="btn primary">Send</button>
+</form>
+</div>
+</section>
+</main>
+</div>
+</div>
+
+<div id="modal-create" class="modal-backdrop" hidden>
+<div class="modal" role="dialog" aria-modal="true" aria-labelledby="create-title">
+<form id="create-form">
+<div class="modal-head">
+<h2 id="create-title">Create Virtual Machine</h2>
+<button type="button" id="create-close" class="modal-close" aria-label="Close">×</button>
+</div>
+<div class="modal-body">
+<h3 class="step-title">Select a name and guest OS</h3>
+<div class="field"><label for="create-name">Name</label><input id="create-name" required maxlength="32" autocomplete="off"></div>
+<div class="field"><label for="create-os-family">Guest OS Family</label><select id="create-os-family" disabled aria-disabled="true" title="Not implemented in s9vm-webadmin"><option>Linux</option></select></div>
+<div class="field"><label for="create-os-version">Guest OS Version</label><select id="create-os-version" disabled aria-disabled="true" title="Not implemented in s9vm-webadmin"><option>Linux 6.x</option></select></div>
+<div class="field"><label for="create-compat">Compatibility</label><select id="create-compat" disabled aria-disabled="true" title="Not implemented in s9vm-webadmin"><option>ESXi 8.0 and later</option></select></div>
+<div class="field"><label for="create-datastore">Datastore</label><select id="create-datastore" disabled aria-disabled="true" title="Not implemented in s9vm-webadmin"><option>datastore1</option></select></div>
+<div class="field"><label for="create-network">Network</label><select id="create-network" disabled aria-disabled="true" title="Not implemented in s9vm-webadmin"><option>VM Network</option></select></div>
+</div>
+<div class="modal-foot">
+<button type="button" id="create-cancel" class="btn">Cancel</button>
+<button type="submit" id="create-submit" class="btn primary">Create VM</button>
+</div>
+</form>
+</div>
+</div>
+
+<div id="toast" role="status" hidden></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const enc = encodeURIComponent;
+const TOKEN_KEY = 's9vm-token';
+const NOT_IMPL = 'Not implemented in s9vm-webadmin';
+let token = sessionStorage.getItem(TOKEN_KEY) || '';
+let vms = [], vmsLoaded = false, selectedVMId = null, filteredVms = [];
+let selectedIds = new Set(), filterText = '', healthOk = false;
+let currentRoute = {name: 'host'};
+let toastTimer, deletedVmId = null;
+let consoleTimer = null, consoleError = false;
+
+function el(tag, text, attrs) {
+  const e = document.createElement(tag);
+  if (text != null) e.textContent = text;
+  if (attrs) Object.assign(e, attrs);
+  return e;
+}
+const guard = async fn => { try { await fn(); } catch (e) { toast(e.message, true); } };
+function toast(message, bad) {
+  const t = $('toast');
+  t.textContent = message;
+  t.className = bad ? 'bad' : '';
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.hidden = true, bad ? 6000 : 2500);
+}
+
+/* ── data-driven menus ───────────────────────────────────────────────── */
+let menuSeq = 0, menuState = null;
+function renderer(items, layer) {
+  const panel = el('div', null, {className: 'menu', tabIndex: -1});
+  panel.id = 'menu-' + ++menuSeq;
+  panel.setAttribute('role', 'menu');
+  for (const item of items) {
+    if (!item) continue;
+    if (item.type === 'separator') {
+      const sep = el('div', null, {className: 'menu-sep'});
+      sep.setAttribute('role', 'separator');
+      panel.append(sep);
+      continue;
+    }
+    const enabled = typeof item.enabled === 'function' ? item.enabled() : item.enabled !== false;
+    const btn = el('button', null, {type: 'button', className: 'menu-item' + (item.danger ? ' danger' : '')});
+    btn.setAttribute('role', 'menuitem');
+    if (!enabled) btn.setAttribute('aria-disabled', 'true');
+    if (item.ni) btn.title = NOT_IMPL;
+    if (item.icon) {
+      const ico = el('span', item.icon, {className: 'ico'});
+      ico.setAttribute('aria-hidden', 'true');
+      btn.append(ico);
+    }
+    btn.append(el('span', item.label ?? ''));
+    const submenu = item.type === 'menu';
+    if (submenu) {
+      btn.setAttribute('aria-haspopup', 'menu');
+      btn.setAttribute('aria-expanded', 'false');
+      const chev = el('span', '▸', {className: 'chev'});
+      chev.setAttribute('aria-hidden', 'true');
+      btn.append(chev);
+    }
+    btn.onclick = e => {
+      e.stopPropagation();
+      if (!enabled) return;
+      if (submenu) openSub(layer, btn, item);
+      else {
+        closeMenu(true);
+        if (item.action) guard(() => item.action());
+      }
+    };
+    panel.append(btn);
+  }
+  return panel;
+}
+function makeLayer(items, parent, parentItem) {
+  const layer = {items, parent, parentItem, child: null, el: null};
+  layer.el = renderer(items, layer);
+  return layer;
+}
+function placeMenu(panel, x, y, trigger) {
+  const r = panel.getBoundingClientRect(), vw = innerWidth, vh = innerHeight, m = 4;
+  if (trigger) {
+    const t = trigger.getBoundingClientRect();
+    if (x + r.width > vw - m) x = t.right - r.width;
+    if (y + r.height > vh - m) y = t.top - r.height - 2;
+  } else {
+    if (x + r.width > vw - m) x -= r.width;
+    if (y + r.height > vh - m) y -= r.height;
+  }
+  panel.style.left = Math.max(m, Math.min(x, Math.max(m, vw - r.width - m))) + 'px';
+  panel.style.top = Math.max(m, Math.min(y, Math.max(m, vh - r.height - m))) + 'px';
+}
+const focusFirst = panel => {
+  const first = panel.querySelector('.menu-item:not([aria-disabled="true"])');
+  (first || panel).focus();
+};
+function closeAfter(layer) {
+  while (menuState && menuState.layers.length && menuState.layers[menuState.layers.length - 1] !== layer) {
+    const l = menuState.layers.pop();
+    l.el.remove();
+    if (l.parentItem) l.parentItem.setAttribute('aria-expanded', 'false');
+    if (l.parent) l.parent.child = null;
+  }
+}
+function closeTopLayer() {
+  if (!menuState || menuState.layers.length < 2) return;
+  const layer = menuState.layers.pop();
+  layer.el.remove();
+  if (layer.parent) layer.parent.child = null;
+  if (layer.parentItem) {
+    layer.parentItem.setAttribute('aria-expanded', 'false');
+    layer.parentItem.focus();
+  }
+}
+function openSub(parent, btn, item) {
+  const same = parent.child && parent.child.parentItem === btn;
+  closeAfter(parent);
+  if (same) return;
+  const child = makeLayer(item.items || [], parent, btn);
+  parent.child = child;
+  document.body.append(child.el);
+  child.el.style.visibility = 'hidden';
+  const r = btn.getBoundingClientRect(), cr = child.el.getBoundingClientRect();
+  let x = r.right + 1;
+  if (x + cr.width > innerWidth - 4) x = r.left - cr.width - 1;
+  let y = r.top;
+  if (y + cr.height > innerHeight - 4) y = Math.max(4, innerHeight - cr.height - 4);
+  child.el.style.left = Math.max(4, Math.min(x, Math.max(4, innerWidth - cr.width - 4))) + 'px';
+  child.el.style.top = Math.max(4, y) + 'px';
+  child.el.style.visibility = '';
+  btn.setAttribute('aria-expanded', 'true');
+  btn.setAttribute('aria-controls', child.el.id);
+  if (menuState) menuState.layers.push(child);
+  focusFirst(child.el);
+}
+function closeMenu(refocus) {
+  if (!menuState) return;
+  const st = menuState;
+  menuState = null;
+  for (const l of st.layers) l.el.remove();
+  document.removeEventListener('pointerdown', st.onDown, true);
+  document.removeEventListener('keydown', st.onKey, true);
+  if (st.trigger) {
+    st.trigger.setAttribute('aria-expanded', 'false');
+    st.trigger.removeAttribute('aria-controls');
+  }
+  if (!refocus) return;
+  const target = st.trigger || st.prevFocus;
+  if (target && target.isConnected && typeof target.focus === 'function') target.focus();
+}
+function openMenu(items, opts = {}) {
+  const trigger = opts.trigger || null;
+  if (menuState && trigger && menuState.trigger === trigger) { closeMenu(true); return; }
+  const prevFocus = document.activeElement;
+  if (menuState) closeMenu(false);
+  const root = makeLayer(items, null, null);
+  document.body.append(root.el);
+  root.el.style.visibility = 'hidden';
+  if (opts.x != null) placeMenu(root.el, opts.x, opts.y, null);
+  else {
+    const r = trigger.getBoundingClientRect();
+    placeMenu(root.el, r.left, r.bottom + 2, trigger);
+  }
+  root.el.style.visibility = '';
+  if (trigger) {
+    trigger.setAttribute('aria-expanded', 'true');
+    trigger.setAttribute('aria-controls', root.el.id);
+  }
+  const onDown = e => {
+    if (e.target.closest && e.target.closest('.menu')) return;
+    if (menuState && menuState.trigger && menuState.trigger.contains(e.target)) return;
+    closeMenu(false);
+  };
+  const onKey = e => {
+    if (!menuState) return;
+    const layers = menuState.layers;
+    const layer = layers[layers.length - 1];
+    const active = document.activeElement;
+    const enabledNodes = [...layer.el.querySelectorAll('.menu-item')]
+      .filter(n => n.getAttribute('aria-disabled') !== 'true');
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (layers.length > 1) closeTopLayer(); else closeMenu(true);
+      return;
+    }
+    if (e.key === 'Tab') { e.preventDefault(); closeMenu(true); return; }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!enabledNodes.length) return;
+      let i = enabledNodes.indexOf(active);
+      i = i < 0 ? (e.key === 'ArrowDown' ? 0 : enabledNodes.length - 1)
+        : (i + (e.key === 'ArrowDown' ? 1 : -1) + enabledNodes.length) % enabledNodes.length;
+      enabledNodes[i].focus();
+      return;
+    }
+    if (e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      if (enabledNodes.length) enabledNodes[e.key === 'Home' ? 0 : enabledNodes.length - 1].focus();
+      return;
+    }
+    if (e.key === 'ArrowRight') {
+      if (active && active.getAttribute('aria-haspopup') === 'menu' && active.getAttribute('aria-disabled') !== 'true') {
+        e.preventDefault();
+        active.click();
+      }
+      return;
+    }
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      if (layers.length > 1) closeTopLayer(); else closeMenu(true);
+    }
+  };
+  menuState = {layers: [root], trigger, prevFocus, onDown, onKey};
+  document.addEventListener('pointerdown', onDown, true);
+  document.addEventListener('keydown', onKey, true);
+  focusFirst(root.el);
+}
+function menuButton(btn, items) {
+  btn.setAttribute('aria-haspopup', 'menu');
+  btn.setAttribute('aria-expanded', 'false');
+  btn.onclick = () => openMenu(typeof items === 'function' ? items() : items, {trigger: btn});
+  return btn;
+}
+function bindContext(tr, items) {
+  tr.oncontextmenu = e => {
+    e.preventDefault();
+    openMenu(typeof items === 'function' ? items() : items, {x: e.clientX, y: e.clientY});
+  };
+  return tr;
+}
+
+/* ── API queue / session ─────────────────────────────────────────────── */
+let queue = Promise.resolve();
+function api(url, options = {}) {
+  const run = async () => {
+    const headers = {Authorization: 'Bearer ' + token, ...(options.headers || {})};
+    const r = await fetch(url, {...options, headers, signal: AbortSignal.timeout(20000)});
+    if (r.status === 401) {
+      signOut('Wrong or expired token.');
+      const e = new Error('unauthorized');
+      e.status = 401;
+      throw e;
+    }
+    if (!r.ok) {
+      const text = (await r.text()).trim();
+      const e = new Error(text || r.statusText || ('HTTP ' + r.status));
+      e.status = r.status;
+      if (r.status === 429 && !text) e.message = 'Too many failed logins, retry in 10 s.';
+      throw e;
+    }
+    const type = r.headers.get('content-type') || '';
+    if (type.startsWith('application/json')) return r.json();
+    if (type.startsWith('application/octet-stream')) return new Uint8Array(await r.arrayBuffer());
+    return r.text();
+  };
+  const result = queue.then(run, run);
+  queue = result.catch(() => {});
+  return result;
+}
+const post = (url, body) => api(url, {method: 'POST', body});
+
+function setOnline(on, err) {
+  const dot = $('dot'), conn = $('conn');
+  dot.className = on ? 'dot on' : 'dot';
+  conn.textContent = on ? 'online' : 'offline';
+  dot.title = on ? '' : ('offline: ' + (err && err.message ? err.message : (err ? String(err) : 'disconnected')));
+}
+const loginError = err => {
+  if (err && err.message === 'unauthorized') return 'Wrong or expired token.';
+  if (err && err.status === 429) return err.message || 'Too many failed logins, retry in 10 s.';
+  return err && err.message ? err.message : String(err);
+};
+function signOut(message) {
+  closeMenu(false);
+  stopConsolePolling();
+  consoleError = false;
+  selectedVMId = null;
+  selectedIds.clear();
+  token = '';
+  sessionStorage.removeItem(TOKEN_KEY);
+  $('console-out').textContent = '';
+  $('host-console-state').textContent = 'No virtual machine selected';
+  $('app').hidden = true;
+  $('login').hidden = false;
+  $('login-error').textContent = message || '';
+  setOnline(false);
+}
+async function signIn() {
+  await refresh();
+  sessionStorage.setItem(TOKEN_KEY, token);
+  $('login').hidden = true;
+  $('app').hidden = false;
+  $('login-error').textContent = '';
+  setOnline(true);
+  route();
+  await checkHealth();
+}
+$('login').onsubmit = async e => {
+  e.preventDefault();
+  token = $('token').value.trim();
+  try {
+    await signIn();
+    $('token').value = '';
+  } catch (err) {
+    $('login-error').textContent = loginError(err);
+  }
+};
+$('logout').onclick = () => signOut();
+
+/* ── health ──────────────────────────────────────────────────────────── */
+async function checkHealth() {
+  let ok = false;
+  try {
+    const r = await fetch('/api/health', {signal: AbortSignal.timeout(5000)});
+    ok = r.ok;
+  } catch (e) {
+    ok = false;
+  }
+  healthOk = ok;
+  updateHealthUI();
+}
+function updateHealthUI() {
+  const text = healthOk ? 'Connected' : 'Unknown';
+  const badge = $('host-badge');
+  badge.textContent = text;
+  badge.className = 'badge ' + (healthOk ? 'state-running' : 'state-unknown');
+  $('host-state').textContent = text;
+  $('host-health').textContent = healthOk ? 'Healthy' : 'Unknown';
+}
+
+/* ── menus content ───────────────────────────────────────────────────── */
+const ni = label => ({type: 'action', label, enabled: false, ni: true});
+function hostMenuItems() {
+  return [
+    {type: 'action', label: 'Refresh', action: async () => {
+      await refresh();
+      await checkHealth();
+      toast('Host refreshed');
+    }},
+    {type: 'separator'},
+    ...['Enter Maintenance Mode', 'Exit Maintenance Mode', 'Reboot Host', 'Shut Down Host',
+      'Lockdown Mode', 'Exit Lockdown Mode', 'Manage with vCenter', 'Disconnect from vCenter',
+      'Add Host', 'Create Datastore', 'Export Logs', 'Start SSH', 'Stop SSH', 'Start Shell', 'Stop Shell']
+      .map(ni)
+  ];
+}
+function vmMenuItems(v) {
+  const has = !!v;
+  return [
+    {type: 'action', label: 'Power On', enabled: has && v.state !== 1 && v.state !== 2, action: async () => {
+      await post(`/api/vms/${v.id}/start`);
+      toast(`VM "${v.name}" powered on`);
+      await refresh();
+    }},
+    {type: 'action', label: 'Power Off', enabled: false, ni: true},
+    {type: 'action', label: 'Suspend', enabled: has && v.state === 1, action: async () => {
+      await post(`/api/vms/${v.id}/pause`);
+      toast(`VM "${v.name}" suspended`);
+      await refresh();
+    }},
+    {type: 'action', label: 'Resume', enabled: has && v.state === 2, action: async () => {
+      await post(`/api/vms/${v.id}/resume`);
+      toast(`VM "${v.name}" resumed`);
+      await refresh();
+    }},
+    ni('Reset'),
+    ni('Shut Down Guest OS'),
+    ni('Restart Guest OS'),
+    {type: 'separator'},
+    {type: 'action', label: 'Open Console', enabled: has, action: () => openConsole(v)},
+    ni('Open Console in New Tab'),
+    ni('Open Remote Console'),
+    ni('Download VMRC'),
+    {type: 'separator'},
+    ni('Edit Settings'),
+    {type: 'separator'},
+    ni('Take Snapshot'),
+    ni('Manage Snapshots'),
+    {type: 'separator'},
+    ni('Clone'),
+    ni('Migrate'),
+    ni('Export OVF'),
+    ni('Autostart'),
+    ni('Consolidate Disks'),
+    ni('Unregister'),
+    ni('Register VM'),
+    {type: 'separator'},
+    {type: 'action', label: 'Delete', danger: true, enabled: has, action: async () => {
+      if (!confirm(`Delete VM "${v.name}" (id ${v.id})?`)) return;
+      deletedVmId = v.id;
+      await post(`/api/vms/${v.id}/destroy`);
+      toast(`VM "${v.name}" deleted`);
+      await refresh();
+    }}
+  ];
+}
+
+/* ── VM state helpers ────────────────────────────────────────────────── */
+const STATE_NAMES = {0: 'Created', 1: 'Running', 2: 'Paused', 3: 'Stopped', 4: 'Failed'};
+const STATE_CLASSES = {0: 'state-created', 1: 'state-running', 2: 'state-paused', 3: 'state-stopped', 4: 'state-failed'};
+const stateName = s => STATE_NAMES[s] || 'Unknown';
+const stateClass = s => STATE_CLASSES[s] || 'state-unknown';
+const size = n => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KiB' : (n / 1048576).toFixed(1) + ' MiB';
+const currentVm = () => currentRoute.name === 'vm' ? vms.find(x => x.id === currentRoute.id) : null;
+
+/* ── rendering ───────────────────────────────────────────────────────── */
+function renderHostInfo() {
+  const total = vms.length;
+  const running = vms.filter(v => v.state === 1).length;
+  const paused = vms.filter(v => v.state === 2).length;
+  const stopped = vms.filter(v => v.state === 3 || v.state === 0).length;
+  $('host-vmcount').textContent = total;
+  $('host-vcpus').textContent = vms.reduce((a, v) => a + (Number(v.vcpus) || 0), 0);
+  $('host-memory').textContent = size(vms.reduce((a, v) => a + (Number(v.pages) || 0) * 4096, 0));
+  $('host-vm-total').textContent = total;
+  $('host-vm-running').textContent = running;
+  $('host-vm-paused').textContent = paused;
+  $('host-vm-stopped').textContent = stopped;
+}
+function updateCheckAll() {
+  const cbs = [...document.querySelectorAll('#vms-body input[type="checkbox"]')];
+  const checked = cbs.filter(c => c.checked).length;
+  const ca = $('check-all');
+  ca.checked = cbs.length > 0 && checked === cbs.length;
+  ca.indeterminate = checked > 0 && checked < cbs.length;
+}
+function renderVmsTable() {
+  const q = filterText;
+  filteredVms = vms.filter(v => !q || v.name.toLowerCase().includes(q) || String(v.id) === q || stateName(v.state).toLowerCase().includes(q));
+  const rows = filteredVms.map(v => {
+    const tr = el('tr');
+    const cb = el('input', null, {type: 'checkbox'});
+    cb.checked = selectedIds.has(v.id);
+    cb.setAttribute('aria-label', `Select ${v.name}`);
+    cb.onchange = () => {
+      if (cb.checked) selectedIds.add(v.id); else selectedIds.delete(v.id);
+      updateCheckAll();
+    };
+    const tdC = el('td'); tdC.append(cb); tr.append(tdC);
+    const tdN = el('td');
+    tdN.append(el('a', v.name, {href: `#vm/${v.id}/summary`, className: 'vm-link'}));
+    tr.append(tdN);
+    const tdS = el('td');
+    tdS.append(el('span', stateName(v.state), {className: 'badge ' + stateClass(v.state)}));
+    tr.append(tdS);
+    tr.append(el('td', String(v.vcpus)));
+    tr.append(el('td', size((Number(v.pages) || 0) * 4096)));
+    tr.append(el('td', String(v.id)));
+    const tdA = el('td', null, {className: 'act'});
+    const btn = el('button', 'Actions ▾', {type: 'button', className: 'btn btn-sm'});
+    menuButton(btn, () => vmMenuItems(v));
+    tdA.append(btn); tr.append(tdA);
+    bindContext(tr, () => vmMenuItems(v));
+    return tr;
+  });
+  if (!rows.length) {
+    const tr = el('tr');
+    const td = el('td', 'No virtual machines', {className: 'empty'});
+    td.colSpan = 7;
+    tr.append(td);
+    rows.push(tr);
+  }
+  $('vms-body').replaceChildren(...rows);
+  updateCheckAll();
+}
+function renderHostConsole() {
+  if (vmsLoaded && selectedVMId != null && !vms.some(v => v.id === selectedVMId)) {
+    selectedVMId = null;
+    $('console-out').textContent = '';
+    stopConsolePolling();
+  }
+  const sel = $('host-console-vm');
+  const opts = [{value: '', label: 'Select a virtual machine'}, ...vms.map(v => ({value: String(v.id), label: `${v.name} (id ${v.id})`}))];
+  const same = sel.options.length === opts.length && opts.every((o, i) => sel.options[i].value === o.value && sel.options[i].textContent === o.label);
+  if (!same) sel.replaceChildren(...opts.map(o => el('option', o.label, {value: o.value})));
+  sel.value = selectedVMId == null ? '' : String(selectedVMId);
+  const v = selectedVMId == null ? null : vms.find(x => x.id === selectedVMId);
+  $('host-console-state').textContent = v ? stateName(v.state) : 'No virtual machine selected';
+  const launch = $('host-console-launch');
+  launch.disabled = !v;
+  launch.setAttribute('aria-disabled', String(!v));
+}
+function renderVmDetail() {
+  if (currentRoute.name !== 'vm') return;
+  const vm = currentVm();
+  const tab = currentRoute.tab;
+  $('vm-panel-summary').hidden = tab !== 'summary';
+  $('vm-panel-console').hidden = tab !== 'console';
+  for (const [id, active] of [['vm-tab-summary', tab === 'summary'], ['vm-tab-console', tab === 'console']]) {
+    $(id).classList.toggle('active', active);
+    $(id).setAttribute('aria-selected', String(active));
+  }
+  if (!vm) {
+    $('vm-crumb-name').textContent = '';
+    $('vm-title-name').textContent = 'Virtual Machine';
+    const badge = $('vm-title-state');
+    badge.textContent = '';
+    badge.className = 'badge';
+    for (const id of ['vm-name', 'vm-state', 'vm-id', 'vm-vcpus', 'vm-memory']) $(id).textContent = '-';
+    return;
+  }
+  const st = stateName(vm.state);
+  $('vm-crumb-name').textContent = vm.name;
+  $('vm-title-name').textContent = vm.name;
+  const badge = $('vm-title-state');
+  badge.textContent = st;
+  badge.className = 'badge ' + stateClass(vm.state);
+  $('vm-name').textContent = vm.name;
+  $('vm-state').textContent = st;
+  $('vm-id').textContent = vm.id;
+  $('vm-vcpus').textContent = vm.vcpus;
+  $('vm-memory').textContent = size((Number(vm.pages) || 0) * 4096);
+}
+function renderAll() {
+  renderHostInfo();
+  renderVmsTable();
+  renderHostConsole();
+  renderVmDetail();
+}
+async function refresh() {
+  const data = await api('/api/vms');
+  vms = Array.isArray(data.vms) ? data.vms : [];
+  vmsLoaded = true;
+  for (const id of [...selectedIds]) if (!vms.some(v => v.id === id)) selectedIds.delete(id);
+  if (currentRoute.name === 'vm' && !vms.some(v => v.id === currentRoute.id)) {
+    const id = currentRoute.id;
+    selectedVMId = null;
+    $('console-out').textContent = '';
+    stopConsolePolling();
+    if (deletedVmId !== id) toast('Virtual machine no longer exists');
+    deletedVmId = null;
+    navigate('#vms');
+  }
+  renderAll();
+}
+
+/* ── selection / console ─────────────────────────────────────────────── */
+function setSelectedVM(id) {
+  if (id !== selectedVMId) {
+    selectedVMId = id;
+    $('console-out').textContent = '';
+    stopConsolePolling();
+    consoleError = false;
+  }
+  renderHostConsole();
+}
+function vmsActionsTarget() {
+  if (selectedIds.size !== 1) return null;
+  const id = [...selectedIds][0];
+  return vms.find(v => v.id === id) || null;
+}
+function openConsole(v) {
+  setSelectedVM(v.id);
+  navigate(`#vm/${v.id}/console`);
+}
+function consoleReady() {
+  return !!token && !$('app').hidden && !document.hidden &&
+    currentRoute.name === 'vm' && currentRoute.tab === 'console' &&
+    selectedVMId != null && selectedVMId === currentRoute.id && !consoleError;
+}
+function stopConsolePolling() {
+  if (consoleTimer) { clearTimeout(consoleTimer); consoleTimer = null; }
+}
+function restartConsolePolling() {
+  stopConsolePolling();
+  consoleError = false;
+  if (consoleReady()) consolePoll();
+}
+async function consolePoll() {
+  consoleTimer = null;
+  const id = selectedVMId;
+  if (!consoleReady() || id == null) return;
+  try {
+    const bytes = await api(`/api/vms/${id}/console`);
+    if (!consoleReady() || id !== selectedVMId) return;
+    if (bytes.length) {
+      const out = $('console-out');
+      out.textContent += new TextDecoder().decode(bytes);
+      out.scrollTop = out.scrollHeight;
+    }
+  } catch (e) {
+    if (e.message === 'unauthorized' || !consoleReady() || id !== selectedVMId) return;
+    consoleError = true;
+    console.error(e);
+    const out = $('console-out');
+    out.textContent += `\n[console error: ${e.message}]\n`;
+    out.scrollTop = out.scrollHeight;
+    return;
+  }
+  if (consoleReady() && id === selectedVMId) consoleTimer = setTimeout(consolePoll, 500);
+}
+$('host-console-vm').onchange = () => {
+  const value = $('host-console-vm').value;
+  setSelectedVM(value === '' ? null : Number(value));
+};
+$('host-console-launch').onclick = () => {
+  if (selectedVMId == null) return;
+  navigate(`#vm/${selectedVMId}/console`);
+};
+$('console-form').onsubmit = e => {
+  e.preventDefault();
+  if (selectedVMId == null) { toast('Select a virtual machine first', true); return; }
+  const line = $('console-in').value;
+  $('console-in').value = '';
+  const id = selectedVMId;
+  guard(async () => {
+    await post(`/api/vms/${id}/console`, line + '\n');
+  });
+};
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopConsolePolling();
+  else if (currentRoute.name === 'vm' && currentRoute.tab === 'console') restartConsolePolling();
+});
+
+/* ── wizard ──────────────────────────────────────────────────────────── */
+let createFocus = null;
+function openCreateModal() {
+  createFocus = document.activeElement;
+  $('create-form').reset();
+  $('modal-create').hidden = false;
+  $('create-name').focus();
+}
+function closeCreateModal() {
+  $('modal-create').hidden = true;
+  if (createFocus && createFocus.isConnected) createFocus.focus();
+}
+$('btn-create-vm').onclick = openCreateModal;
+$('create-cancel').onclick = closeCreateModal;
+$('create-close').onclick = closeCreateModal;
+$('modal-create').onclick = e => { if (e.target === $('modal-create')) closeCreateModal(); };
+$('create-form').onsubmit = e => {
+  e.preventDefault();
+  const name = $('create-name').value.trim();
+  if (!name) { toast('Name required', true); $('create-name').focus(); return; }
+  guard(async () => {
+    const r = await post(`/api/vms?name=${enc(name)}`);
+    closeCreateModal();
+    toast(`VM "${name}" created (id ${r.id})`);
+    await refresh();
+    navigate('#vms');
+  });
+};
+$('check-all').onchange = () => {
+  const on = $('check-all').checked;
+  for (const v of filteredVms) {
+    if (on) selectedIds.add(v.id); else selectedIds.delete(v.id);
+  }
+  renderVmsTable();
+};
+$('vm-filter').oninput = () => {
+  filterText = $('vm-filter').value.trim().toLowerCase();
+  renderVmsTable();
+};
+
+/* ── navigation / sidebar ────────────────────────────────────────────── */
+const NAV_STORAGE = 's9vm-nav-collapsed';
+let collapsedGroups = new Set();
+try { collapsedGroups = new Set(JSON.parse(sessionStorage.getItem(NAV_STORAGE) || '[]')); } catch {}
+function saveNav() { try { sessionStorage.setItem(NAV_STORAGE, JSON.stringify([...collapsedGroups])); } catch {} }
+function setGroupEl(g, collapsed) {
+  if (!g) return;
+  const name = g.dataset.group;
+  if (collapsed) collapsedGroups.add(name); else collapsedGroups.delete(name);
+  const head = g.querySelector(':scope > .nav-group-head');
+  const items = g.querySelector(':scope > .nav-group-items');
+  if (head) head.setAttribute('aria-expanded', String(!collapsed));
+  if (items) items.hidden = collapsed;
+  saveNav();
+}
+for (const g of document.querySelectorAll('.nav-group')) {
+  const head = g.querySelector(':scope > .nav-group-head');
+  const items = g.querySelector(':scope > .nav-group-items');
+  const collapsed = collapsedGroups.has(g.dataset.group);
+  if (head) head.setAttribute('aria-expanded', String(!collapsed));
+  if (items) items.hidden = collapsed;
+  if (head) head.onclick = () => setGroupEl(g, !collapsedGroups.has(g.dataset.group));
+}
+$('nav-toggle').onclick = () => {
+  const open = $('sidebar').classList.toggle('open');
+  $('nav-toggle').setAttribute('aria-expanded', String(open));
+};
+for (const a of document.querySelectorAll('nav a')) {
+  a.addEventListener('click', () => {
+    $('sidebar').classList.remove('open');
+    $('nav-toggle').setAttribute('aria-expanded', 'false');
+  });
+}
+function parseRoute() {
+  const h = location.hash;
+  if (h === '#host/summary') return {name: 'host'};
+  if (h === '#vms') return {name: 'vms'};
+  const m = /^#vm\/(\d+)\/(summary|console)$/.exec(h);
+  if (m) return {name: 'vm', id: Number(m[1]), tab: m[2]};
+  return null;
+}
+function applyRoute() {
+  stopConsolePolling();
+  const r = currentRoute;
+  $('view-host').hidden = r.name !== 'host';
+  $('view-vms').hidden = r.name !== 'vms';
+  $('view-vm').hidden = r.name !== 'vm';
+  const activeHash = r.name === 'host' ? '#host/summary' : '#vms';
+  for (const a of document.querySelectorAll('nav a')) {
+    if (a.getAttribute('href') === activeHash) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
+  }
+  for (const a of document.querySelectorAll('nav a[aria-current="page"]')) {
+    let g = a.closest('.nav-group');
+    while (g) {
+      if (collapsedGroups.has(g.dataset.group)) setGroupEl(g, false);
+      g = g.parentElement ? g.parentElement.closest('.nav-group') : null;
+    }
+  }
+  if (r.name === 'vm') {
+    if (selectedVMId !== r.id) setSelectedVM(r.id);
+    renderVmDetail();
+    if (r.tab === 'console') {
+      restartConsolePolling();
+      if (!document.hidden) $('console-in').focus();
+    }
+  } else if (r.name === 'vms') {
+    renderVmsTable();
+  } else {
+    renderHostConsole();
+  }
+}
+function route() {
+  let r = parseRoute();
+  if (!r) {
+    r = {name: 'host'};
+    if (location.hash !== '#host/summary') history.replaceState(null, '', '#host/summary');
+  }
+  currentRoute = r;
+  applyRoute();
+}
+function navigate(hash) {
+  if (location.hash === hash) route();
+  else location.hash = hash;
+}
+addEventListener('hashchange', route);
+$('vm-tab-summary').onclick = () => {
+  if (currentRoute.name === 'vm') navigate(`#vm/${currentRoute.id}/summary`);
+};
+$('vm-tab-console').onclick = () => {
+  if (currentRoute.name === 'vm') navigate(`#vm/${currentRoute.id}/console`);
+};
+$('host-actions').setAttribute('aria-haspopup', 'menu');
+menuButton($('host-actions'), hostMenuItems);
+menuButton($('vms-actions'), () => vmMenuItems(vmsActionsTarget()));
+menuButton($('vm-details-actions'), () => vmMenuItems(currentVm()));
+menuButton($('user-btn'), () => [
+  {type: 'action', label: 'Administrator', enabled: false},
+  {type: 'separator'},
+  {type: 'action', label: 'Sign out', action: () => signOut()}
+]);
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !$('modal-create').hidden) {
+    e.preventDefault();
+    closeCreateModal();
+  }
+});
+
+/* ── polling / startup ───────────────────────────────────────────────── */
+async function poll() {
+  if (token && !$('app').hidden && !document.hidden) {
+    try {
+      await refresh();
+      setOnline(true);
+    } catch (e) {
+      console.error(e);
+      setOnline(false, e);
+    }
+  }
+  await checkHealth();
+  setTimeout(poll, 5000);
+}
+if (token) signIn().catch(e => signOut(loginError(e)));
+else signOut();
+poll();
+</script>
+</body>
+</html>
