@@ -382,9 +382,7 @@ impl VolumeGroup {
             return Err(VolumeError::DuplicateName);
         }
         let id = self.next_lv;
-        let next_lv = id
-            .checked_add(1)
-            .ok_or(VolumeError::InsufficientSpace)?;
+        let next_lv = id.checked_add(1).ok_or(VolumeError::InsufficientSpace)?;
         let extents = self.allocate_extents(extents, copies)?;
         self.next_lv = next_lv;
         let extents = extents
@@ -438,9 +436,7 @@ impl VolumeGroup {
             .extents
             .clone();
         let id = self.next_lv;
-        let next_lv = id
-            .checked_add(1)
-            .ok_or(VolumeError::InsufficientSpace)?;
+        let next_lv = id.checked_add(1).ok_or(VolumeError::InsufficientSpace)?;
         // Validate every refcount before mutating so overflow cannot leave a
         // partially incremented snapshot behind.
         for extent in &extents {
@@ -492,10 +488,7 @@ impl VolumeGroup {
         let (extent_index, copies) = {
             let lv = self.lvs.get(&id).ok_or(VolumeError::UnknownLv)?;
             let extent_index = usize::try_from(lp).map_err(|_| VolumeError::UnknownLp)?;
-            let extent = lv
-                .extents
-                .get(extent_index)
-                .ok_or(VolumeError::UnknownLp)?;
+            let extent = lv.extents.get(extent_index).ok_or(VolumeError::UnknownLp)?;
             (extent_index, extent.copies.clone())
         };
 
@@ -624,6 +617,17 @@ impl VolumeGroup {
             }
         }
         Ok(needed)
+    }
+
+    /// Translates a block offset inside logical volume `id` into the
+    /// physical extent and offset within it for mirror copy `copy`.
+    pub fn map_block(&self, id: LvId, block: u64, copy: u8) -> Option<(PhysicalExtent, u64)> {
+        let lv = self.lvs.get(&id)?;
+        let lp = block / self.extent_blocks;
+        let offset = block % self.extent_blocks;
+        let copies = lv.mapping(lp)?;
+        let extent = copies.get(copy as usize)?;
+        Some((*extent, offset))
     }
 
     /// Allocates `count` logical extents of `copies` physical copies each,
@@ -1112,6 +1116,22 @@ mod tests {
             vg.snapshot_lv(lv, "data").unwrap_err(),
             VolumeError::DuplicateName
         );
+    }
+
+    #[test]
+    fn block_translation_spans_extents_and_copies() {
+        let mut vg = vg_with(&[(0, 2), (1, 2)]);
+        let lv = vg.create_lv("data", 2, 1).unwrap();
+        let (first, off) = vg.map_block(lv, 0, 0).unwrap();
+        assert_eq!(off, 0);
+        assert_eq!(vg.map_block(lv, 7, 0).unwrap(), (first, 7));
+        let (second, off) = vg.map_block(lv, 8, 0).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(off, 0);
+        assert_eq!(vg.map_block(lv, 15, 0).unwrap(), (second, 7));
+        assert_eq!(vg.map_block(lv, 16, 0), None);
+        assert_eq!(vg.map_block(lv, 0, 1), None);
+        assert_eq!(vg.map_block(99, 0, 0), None);
     }
 
     #[test]

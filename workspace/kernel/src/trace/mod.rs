@@ -32,6 +32,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::{arch::percpu, process::scheduler, sync::SpinLock};
+pub mod probes;
 
 pub mod category {
     pub const MEM_PF: u64 = 1 << 0;

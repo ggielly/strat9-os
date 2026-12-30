@@ -19,5 +19,6 @@
 - [Syscall Layer](syscall.md)
 - [Changelog](changelog.md)
 - [Publishing](publishing.md)
+- [Kernel Subsystems](kernel-subsystems.md)
 - [Testing Architecture](testing-architecture.md)
 - [Testing Findings Report](testing-findings.md)

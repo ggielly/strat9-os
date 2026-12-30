@@ -60,6 +60,7 @@
 //! [`mailbox`] implements the N1 intrusive mailbox.
 
 pub mod channel;
+pub mod cred;
 pub mod lifecycle;
 pub mod lockfree_ring;
 pub mod mailbox;
@@ -70,6 +71,7 @@ pub mod port;
 pub mod quota;
 pub mod reply;
 pub mod semaphore;
+pub mod semset;
 pub mod shared_ring;
 pub mod test;
 pub mod transport;

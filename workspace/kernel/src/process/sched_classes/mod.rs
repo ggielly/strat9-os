@@ -25,6 +25,7 @@
 //! Adapted from Asterinas.
 
 pub mod fair;
+pub mod fifo_mode;
 pub mod idle;
 pub mod nice;
 pub mod real_time;

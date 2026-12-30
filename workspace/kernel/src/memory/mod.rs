@@ -41,6 +41,7 @@ pub mod region_cap;
 pub mod typed_mem;
 pub mod userslice;
 pub mod vmalloc;
+pub mod vmem;
 pub mod zone;
 
 use crate::{
