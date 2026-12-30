@@ -74,8 +74,8 @@ pub const MAX_NAME: usize = 64;
 pub const MAX_CMDLINE: usize = 256;
 /// Maximum bytes in one memory region.
 pub const MAX_REGION_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum encoded snapshot size.
-pub const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum encoded snapshot size, including the trailing checksum.
+pub const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Snapshot encoding/decoding error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -418,7 +418,7 @@ impl WorldSnapshot {
             push_u64(&mut out, region.gpa);
             push_u32(&mut out, region.data.len() as u32);
             out.extend_from_slice(&region.data);
-            if out.len() > MAX_SNAPSHOT_BYTES {
+            if out.len() > MAX_SNAPSHOT_BYTES - 4 {
                 return Err(SnapshotError::LimitExceeded);
             }
         }
@@ -427,12 +427,12 @@ impl WorldSnapshot {
             push_u32(&mut out, device.id);
             push_u32(&mut out, device.data.len() as u32);
             out.extend_from_slice(&device.data);
-            if out.len() > MAX_SNAPSHOT_BYTES {
+            if out.len() > MAX_SNAPSHOT_BYTES - 4 {
                 return Err(SnapshotError::LimitExceeded);
             }
         }
         encode_iommu(&mut out, &self.iommu)?;
-        if out.len() > MAX_SNAPSHOT_BYTES {
+        if out.len() > MAX_SNAPSHOT_BYTES - 4 {
             return Err(SnapshotError::LimitExceeded);
         }
         let checksum = fnv1a(&out);
@@ -442,7 +442,7 @@ impl WorldSnapshot {
 
     /// Decodes and validates a snapshot stream.
     pub fn decode(bytes: &[u8]) -> Result<Self, SnapshotError> {
-        if bytes.len() > MAX_SNAPSHOT_BYTES + 4 {
+        if bytes.len() > MAX_SNAPSHOT_BYTES {
             return Err(SnapshotError::LimitExceeded);
         }
         if bytes.len() < MAGIC.len() + 4 + 4 + 2 + 4 + 2 + 4 {
@@ -568,7 +568,7 @@ fn encode_iommu(out: &mut Vec<u8>, iommu: &IommuSnapshot) -> Result<(), Snapshot
                 LeafSize::Page2M => 1,
             });
             out.push(perms_to_bits(entry.perms));
-            if out.len() > MAX_SNAPSHOT_BYTES {
+            if out.len() > MAX_SNAPSHOT_BYTES - 4 {
                 return Err(SnapshotError::LimitExceeded);
             }
         }

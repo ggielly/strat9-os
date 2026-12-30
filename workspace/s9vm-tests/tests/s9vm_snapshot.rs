@@ -31,7 +31,8 @@ use iommu::{
 use mmu::Perms;
 use snapshot::{
     fnv1a, CpuStateSnapshot, DeviceState, MemoryRegion, SegmentSnapshot, SnapshotError,
-    VcpuSnapshot, WorldSnapshot, CPU_STATE_VERSION, MAGIC, MAX_NAME, MAX_VCPUS, VERSION,
+    VcpuSnapshot, WorldSnapshot, CPU_STATE_VERSION, MAGIC, MAX_NAME, MAX_SNAPSHOT_BYTES,
+    MAX_VCPUS, VERSION,
 };
 use strat9_abi::vmm::VmmRegs;
 
@@ -374,6 +375,37 @@ fn vcpu_bound_matches_the_per_world_limit() {
         .take(MAX_VCPUS + 1)
         .collect();
     assert_eq!(snapshot.encode(), Err(SnapshotError::LimitExceeded));
+}
+
+#[test]
+fn snapshot_limit_matches_abi_and_enforces_exact_boundary() {
+    assert_eq!(
+        MAX_SNAPSHOT_BYTES as u64,
+        strat9_abi::vmm::VMM_SNAPSHOT_MAX_BYTES
+    );
+    let empty = WorldSnapshot::new().encode().expect("empty encodes");
+    let region_overhead = 8 + 4;
+    let data_len = MAX_SNAPSHOT_BYTES - empty.len() - region_overhead;
+    let make = |extra: usize| {
+        let mut snapshot = WorldSnapshot::new();
+        snapshot.memory.push(MemoryRegion {
+            gpa: 0x1000,
+            data: vec![0; data_len + extra],
+        });
+        snapshot
+    };
+    let max = make(0).encode().expect("exactly max encodes");
+    assert_eq!(max.len(), MAX_SNAPSHOT_BYTES);
+    assert!(max.len() as u64 <= strat9_abi::vmm::VMM_SNAPSHOT_MAX_BYTES);
+    assert_eq!(WorldSnapshot::decode(&max), Ok(make(0)));
+    assert_eq!(make(1).encode(), Err(SnapshotError::LimitExceeded));
+
+    let mut over = max.clone();
+    over.push(0);
+    assert_eq!(
+        WorldSnapshot::decode(&over),
+        Err(SnapshotError::LimitExceeded)
+    );
 }
 
 #[test]
