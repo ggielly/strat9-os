@@ -611,8 +611,8 @@ impl Task {
 
             // Place underflow canary below the frame (at lower address)
             // This detects if interrupt handler overflows downward past expected range
-            let canary_addr = stack_base + Self::STACK_UNDERFLOW_CANARY_OFFSET as u64;
-            *(canary_addr as *mut u64) = 0xBAD57ACBAD57AC;
+            let canary_addr = stack_base + KernelStack::GUARD_OFFSET as u64;
+            *(canary_addr as *mut u64) = KernelStack::GUARD_VALUE;
         }
         self.set_interrupt_rsp(frame_addr);
     }
@@ -1028,6 +1028,12 @@ pub struct KernelStack {
 }
 
 impl KernelStack {
+    /// Software stack guard: a canary word placed 256 bytes above the stack
+    /// bottom. A downward overflow below the reserved margin overwrites it and
+    /// is detected by `guard_ok()` during context validation.
+    pub const GUARD_OFFSET: usize = 0x100;
+    pub const GUARD_VALUE: u64 = 0x5AFE_6A2D_C0DE_57AC;
+
     /// Allocate a new kernel stack using the buddy allocator
     pub fn allocate(size: usize) -> Result<Self, &'static str> {
         if !(64..=1024 * 1024).contains(&size) {
@@ -1087,11 +1093,26 @@ impl KernelStack {
             }
         }
 
+        // Arm the software underflow canary at the bottom margin.
+        unsafe {
+            *((virt_base.as_u64() + Self::GUARD_OFFSET as u64) as *mut u64) =
+                Self::GUARD_VALUE;
+        }
+
         Ok(KernelStack {
             base: phys_base,
             virt_base,
             size,
         })
+    }
+
+    /// True when the stack-bottom canary is intact.
+    pub fn guard_ok(&self) -> bool {
+        // SAFETY: GUARD_OFFSET is inside the allocated stack.
+        let value = unsafe {
+            *((self.virt_base.as_u64() + Self::GUARD_OFFSET as u64) as *const u64)
+        };
+        value == Self::GUARD_VALUE
     }
 
     /// Debug: check if this stack overlaps with another range
