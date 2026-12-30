@@ -1223,6 +1223,12 @@ pub(super) extern "C" fn idle_task_main() -> ! {
         yield_task();
 
         crate::arch::cli();
+        // Isolate the runqueue check from interrupts so a task requeued after a
+        // switch to idle cannot be missed before the timer is stopped.
+        if super::timer_ops::cpu_has_runnable_work(cpu) {
+            crate::arch::sti();
+            continue;
+        }
         super::timer_ops::enter_idle_cpu(cpu);
         // Be explicit on SMP: never rely on inherited IF state.
         // If IF=0, HLT can deadlock that CPU forever.

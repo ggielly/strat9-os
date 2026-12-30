@@ -132,6 +132,20 @@ pub fn resume_cpu_from_idle(cpu: usize) {
     rearm_cpu(cpu, now, false);
 }
 
+/// True when this CPU still has runnable work or a just-preempted task waiting
+/// to be requeued. Interrupts must be disabled by the caller.
+pub fn cpu_has_runnable_work(cpu: usize) -> bool {
+    if cpu >= crate::arch::percpu::MAX_CPUS {
+        return false;
+    }
+    match super::LOCAL_SCHEDULERS[cpu].try_lock_no_irqsave() {
+        Some(guard) => guard.as_ref().map_or(true, |sched| {
+            sched.class_rqs.runnable_len() > 0 || sched.task_to_requeue.is_some()
+        }),
+        None => true,
+    }
+}
+
 pub fn rearm_cpu_remote(cpu: usize) {
     if cpu < crate::arch::percpu::MAX_CPUS
         && cpu != current_cpu_index()
