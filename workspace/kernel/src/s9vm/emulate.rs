@@ -1718,6 +1718,7 @@ fn is_byte_port(kind: PortKind) -> bool {
             | PortKind::Dma
             | PortKind::Fdc
             | PortKind::System
+            | PortKind::Post
             | PortKind::Debug
     )
 }

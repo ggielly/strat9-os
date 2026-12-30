@@ -296,6 +296,20 @@ impl Machine {
 
     pub fn set_profile(&mut self, profile: crate::s9vm::emulate::MachineProfile) {
         self.profile = profile;
+        if profile == crate::s9vm::emulate::MachineProfile::Pc {
+            #[cfg(target_arch = "x86_64")]
+            {
+                // SAFETY: CPUID is available on every x86_64 CPU.
+                let leaf = unsafe { core::arch::x86_64::__cpuid(0) };
+                let mut vendor = [0u8; crate::s9vm::cpuid::VENDOR_LEN];
+                vendor[0..4].copy_from_slice(&leaf.ebx.to_le_bytes());
+                vendor[4..8].copy_from_slice(&leaf.edx.to_le_bytes());
+                vendor[8..12].copy_from_slice(&leaf.ecx.to_le_bytes());
+                self.cpuid.set_vendor(vendor);
+            }
+        } else {
+            self.cpuid.set_vendor(crate::s9vm::cpuid::VENDOR);
+        }
     }
 
     /// Current guest CPU description.
