@@ -88,8 +88,7 @@ l'écran ou le curseur change, `read_cells`/`copy_cells_bytes`.
 height, stride, tile_hashes)`, dirty tiles fusionnées en rectangles, repli
 `FULL` si overflow/tout l'écran change, premier sync/géométrie changée/
 transition texte→pixels en `FULL`, mêmes bornes 1024×768, `stride` de sortie
-= largeur × 4. `decode_source_pixel` décodes 32/24/16/15 bpp (LE) vers
-`0x00RRGGBB` ; 8 bpp indexé renvoie `None` (LFB `Indexed8` → mode `OFF`).
+= largeur × 4. `decode_source_pixel` décode 32/24/16/15 bpp (LE) vers `0x00RRGGBB` ; `decode_source_pixel_with_palette`/`decode_indexed_pixel` decodent 8 bpp via la palette DAC VGA (LFB `Indexed8` et mode 13h).
 Helpers d'entrée : `scancode_to_linux_key`, `pointer_button_bits`,
 `pointer_to_absolute_axis`, `pressed_insert/remove/release_all`.
 - `workspace/kernel/src/s9vm/vbe.rs` : Bochs DISPI `0x01CE/0x01CF`, ID
@@ -111,10 +110,7 @@ ID 18), `new_keyboard`/`new_mouse`/`new_tablet`, files `eventq` (0)/
 `MAX_DISPLAY_INPUT_QUEUE = 64` ; `RELEASE_ALL` prioritaire : vide la file et
 reste seul événement en attente ; file pleine : un pointeur remplace le
 dernier pointeur en attente, le reste est abandonné.
-- `sync_display_text` (nom conservé) : si `vbe::config()` existe et n'est pas
-`Indexed8`, hache la LFB fixe par lignes lues via `read_guest_bytes` puis
-`DisplayModel::sync_pixels` ; sinon lit la grille texte `0xB8000` et le
-curseur BDA `0x450` ; VBE configuré mais LFB non mappée/8 bpp → `OFF`.
+- `sync_display_text` (nom conservé) : si `vbe::config()` existe, hache la LFB fixe (32/24/16/15 bpp, ou 8 bpp indexé converti via la palette DAC VGA) par lignes lues via `read_guest_bytes` puis `DisplayModel::sync_pixels` ; sinon si `vga.mode_13h()` et `0xA0000` est mappé, utilise le mode pixels 320×200×8 (palette DAC VGA) ; sinon lit la grille texte `0xB8000` et le curseur BDA `0x450` ; LFB non mappée → `OFF`.
 - `map_display_lfb` mappe `LFB_BASE` sur `MAX_LFB_BYTES` en lecture/écriture
 (idempotent, refuse `Busy` pendant un run) ; le daemon mappe la même plage
 via `SYS_VMM_MAP_MEM` avant `START`.
@@ -259,13 +255,12 @@ en-tête partagé, JSON borné, statuts typés) ; parseurs testés sans panique.
 - ROM SeaVGABIOS actuelle stdvga **non reconstruite en Bochs DISPI** : le
 modèle VBE cible l'interface Bochs `0x1CE/0x1CF`, script/config firmware à
 faire.
-- modes VGA planaires/A0000/latches/REP non implémentés (mode 13h non plus) ;
-seul le VBE linéaire est câblé.
+- modes VGA planaires 16 couleurs / latches / piégeage `A0000` / `REP` non implémentés ; le VBE linéaire et le mode VGA 13h (linéaire 320×200×8 à `0xA0000`) sont câblés ; la palette DAC VGA est réelle (3C7/3C8/3C9/3C6) mais absente du snapshot S9DEVS3.
 - bzImage / démarrage Linux direct non branché dans le daemon (modèles purs
 `bzimage`/`linuxboot` existants mais pas le chemin daemon).
 - snapshot `S9DEVS3` exclut VBE, souris PS/2, virtio-gpu et virtio-input
 (reset au restore ; `S9DEVS4` à définir).
-- LFB suppose les offsets x/y nuls ; 8 bpp indexé non supporté (pixels OFF) ;
+- LFB suppose les offsets x/y nuls ; le 8 bpp indexé utilise la palette DAC VGA (pas de palette VBE dédiée) ;
 pas de test runtime QEMU/navigateur ; pointeur absolu navigateur non activé
 (WS envoie du relatif pointer lock).
 - pas d'audio, pas de glyphes hors CP437, pas de curseur matériel en pixels,

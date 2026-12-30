@@ -27,9 +27,12 @@
 //! cursor; it keeps a shadow copy, computes dirty rectangles and publishes a
 //! [`VmmDisplayInfo`] snapshot.
 //!
-//! Scope (v1): x86 16/32-bit BIOS guests. Text mode VGA (80x25) and VBE
-//! linear-framebuffer pixels (`XRGB8888`) are implemented. Windows/UEFI/OVMF
-//! guests are out of scope for v1; Linux virtio-gpu/virtio-input is phase 4.
+//! Scope (v1): x86 16/32-bit BIOS guests. Text mode VGA (80x25), VBE
+//! linear-framebuffer pixels (including indexed 8 bpp decoded through the VGA
+//! DAC palette) and VGA mode 13h (320x200x8 linear at `0xA0000`) are
+//! implemented. VGA planar 16-color modes (`< 8 bpp`), write pipelines and
+//! REP operations are out of scope; Windows/UEFI/OVMF guests are out of
+//! scope for v1; Linux virtio-gpu/virtio-input is phase 4.
 //! The boot/firmware side (phase 0) lives on a separate branch and maps the
 //! fixed LFB window at `vbe::LFB_BASE` before `START`.
 //!
@@ -42,9 +45,7 @@
 //! [`pointer_to_absolute_axis`] and the pressed-key set helpers) live here so
 //! they stay pure and host-testable.
 //!
-//! Out of scope for this batch: VGA planar modes and mode 13h (phase 3
-//! hardware work, depends on the phase 0 VGA fixes). Absolute pointers use the
-//! virtio-input tablet for Linux guests (phase 4).
+//! Absolute pointers use the virtio-input tablet for Linux guests (phase 4).
 
 use alloc::{vec, vec::Vec};
 use strat9_abi::vmm::{
@@ -601,11 +602,36 @@ pub fn copy_pixel_bytes(pixels: &[u32], offset: usize, out: &mut [u8]) -> Option
     Some(count)
 }
 
+/// Decodes one palette index to `0x00RRGGBB` XRGB8888 using an R,G,B palette
+/// of 256 entries (`768` bytes, already 8-bit expanded).
+pub fn decode_indexed_pixel(index: u8, palette: &[u8; 768]) -> u32 {
+    let base = index as usize * 3;
+    (u32::from(palette[base]) << 16)
+        | (u32::from(palette[base + 1]) << 8)
+        | u32::from(palette[base + 2])
+}
+
+/// Decodes one source pixel to `0x00RRGGBB` XRGB8888, using `palette` for the
+/// palette-indexed 8 bpp layout.
+pub fn decode_source_pixel_with_palette(
+    src: &[u8],
+    bpp: u16,
+    palette: &[u8; 768],
+) -> Option<u32> {
+    if bpp == 8 {
+        let index = *src.first()?;
+        return Some(decode_indexed_pixel(index, palette));
+    }
+    decode_source_pixel(src, bpp)
+}
+
 /// Decodes one source pixel (little-endian bytes, `bpp` bits per pixel) to
 /// `0x00RRGGBB` XRGB8888.
 ///
-/// Supports the VBE layouts used by `vbe::PixelFormat` except
-/// palette-indexed 8 bpp; returns `None` for an unsupported depth.
+/// Supports the direct-colour VBE layouts (32/24/16/15 bpp) used by
+/// `vbe::PixelFormat`; palette-indexed 8 bpp needs
+/// [`decode_source_pixel_with_palette`]. Returns `None` for an unsupported
+/// depth.
 pub fn decode_source_pixel(src: &[u8], bpp: u16) -> Option<u32> {
     match bpp {
         32 => {

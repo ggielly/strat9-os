@@ -31,6 +31,13 @@
 //! The model stores the register bytes and makes the status port report a
 //! display-enabled/vertical-retrace pattern that alternates on every read, so
 //! a retrace poll always terminates.
+//!
+//! It also stores the 256-entry DAC palette (6-bit RGB components) written
+//! through `0x3C8`/`0x3C9` and read through `0x3C7`/`0x3C9`, so an indexed
+//! 8 bpp source (VBE 8 bpp or VGA mode 13h) can be decoded to XRGB8888.
+//! Planar 16-color modes, the write pipeline and REP operations are out of
+//! scope for v1. The DAC palette is not part of the `S9DEVS3` device snapshot
+//! (size kept unchanged); adding it requires a `S9DEVS4` format.
 
 /// First port of the mono CRTC block (`0x3B0..=0x3BF`).
 pub const MONO_BASE: u16 = 0x3B0;
@@ -50,6 +57,12 @@ const ATTRIBUTE_REGS: usize = 32;
 const SEQUENCER_REGS: usize = 8;
 const GRAPHICS_REGS: usize = 16;
 const CRTC_REGS: usize = 32;
+/// Number of DAC palette entries.
+pub const DAC_ENTRIES: usize = 256;
+/// Number of components per DAC palette entry (R, G, B).
+pub const DAC_COMPONENTS: usize = 3;
+/// Total byte count of the raw 6-bit RGB palette.
+pub const PALETTE_BYTES: usize = DAC_ENTRIES * DAC_COMPONENTS;
 
 /// True if the port belongs to the VGA register file.
 pub fn handles_port(port: u16) -> bool {
@@ -78,6 +91,12 @@ pub struct Vga {
     dac_read_index: u8,
     dac_write_index: u8,
     dac_read_active: bool,
+    /// Next DAC component (0=R, 1=G, 2=B) of the current read/write sequence.
+    dac_component: u8,
+    /// DAC pixel mask register (`0x3C6`), reset to `0xFF`.
+    dac_mask: u8,
+    /// Raw 6-bit RGB palette, `R,G,B` per entry.
+    palette: [u8; PALETTE_BYTES],
     /// Alternates on every status read: `false` = display enabled, `true` =
     /// vertical retrace.
     status_flip: bool,
@@ -98,11 +117,18 @@ impl Vga {
             dac_read_index: 0,
             dac_write_index: 0,
             dac_read_active: false,
+            dac_component: 0,
+            dac_mask: 0xFF,
+            palette: [0; PALETTE_BYTES],
             status_flip: false,
         }
     }
 
     /// Serialises the VGA register files and indices.
+    ///
+    /// The blob size is unchanged (96 bytes) so existing `S9DEVS3` snapshots
+    /// stay valid. The DAC palette, mask and component counter are not
+    /// serialised yet; that is a `S9DEVS4` change.
     pub fn snapshot_state(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(32 + 8 + 16 + 32 + 12);
         out.extend_from_slice(&self.attribute);
@@ -162,7 +188,9 @@ impl Vga {
                     0x09
                 }
             }
-            0x3C2 => 0,
+            // Input status register 0 / miscellaneous output is write-only
+            // in the model; `0x3CC` reads as zero.
+            0x3C2 | 0x3CC => 0,
             // CRTC (colour and mono aliases).
             0x3D4 | 0x3B4 => self.crtc_index,
             0x3D5 | 0x3B5 => self.crtc[(self.crtc_index as usize) % CRTC_REGS],
@@ -174,18 +202,11 @@ impl Vga {
             // Graphics controller.
             0x3CE => self.graphics_index,
             0x3CF => self.graphics[(self.graphics_index as usize) % GRAPHICS_REGS],
-            // DAC palette: mask register and independent read/write indices.
-            0x3C6 => 0xFF,
+            // DAC palette: mask register, independent read/write indices and
+            // the sequenced 6-bit RGB components.
+            0x3C6 => self.dac_mask,
             0x3C7 | 0x3C8 => self.dac_index(),
-            0x3C9 => {
-                if self.dac_read_active {
-                    self.dac_read_index = self.dac_read_index.wrapping_add(1);
-                    0
-                } else {
-                    self.dac_write_index = self.dac_write_index.wrapping_add(1);
-                    0
-                }
-            }
+            0x3C9 => self.read_dac_component(),
             // Other registers in the two VGA windows read as zero.
             p if (MONO_BASE..=0x3BF).contains(&p) || (COLOUR_BASE..=COLOUR_END).contains(&p) => 0,
             _ => return None,
@@ -219,22 +240,49 @@ impl Vga {
             0x3CE => self.graphics_index = value,
             0x3CF => self.graphics[(self.graphics_index as usize) % GRAPHICS_REGS] = value,
             // Palette paths use their own indices, never the attribute index.
+            0x3C6 => self.dac_mask = value,
             0x3C7 => {
                 self.dac_read_index = value;
                 self.dac_read_active = true;
+                self.dac_component = 0;
             }
             0x3C8 => {
                 self.dac_write_index = value;
                 self.dac_read_active = false;
+                self.dac_component = 0;
             }
-            0x3C9 => {
-                if self.dac_read_active {
-                    self.dac_read_index = self.dac_read_index.wrapping_add(1);
-                } else {
-                    self.dac_write_index = self.dac_write_index.wrapping_add(1);
-                }
-            }
+            0x3C9 => self.write_dac_component(value),
+            // 0x3C2 is the write-only misc output register and 0x3CC is its
+            // read alias in our minimal model; both are ignored/zeroed.
+            0x3C2 | 0x3CC => {}
             _ => {}
+        }
+    }
+
+    /// Reads the next DAC component from the read index and advances to the
+    /// next component, moving to the next palette entry after blue.
+    fn read_dac_component(&mut self) -> u8 {
+        let entry = self.dac_read_index as usize;
+        let component = (self.dac_component as usize) % DAC_COMPONENTS;
+        let value = self.palette[entry * DAC_COMPONENTS + component];
+        self.dac_component = self.dac_component.wrapping_add(1);
+        if self.dac_component as usize >= DAC_COMPONENTS {
+            self.dac_component = 0;
+            self.dac_read_index = self.dac_read_index.wrapping_add(1);
+        }
+        value
+    }
+
+    /// Writes the next DAC component to the write index and advances to the
+    /// next component, moving to the next palette entry after blue.
+    fn write_dac_component(&mut self, value: u8) {
+        let entry = self.dac_write_index as usize;
+        let component = (self.dac_component as usize) % DAC_COMPONENTS;
+        self.palette[entry * DAC_COMPONENTS + component] = value & 0x3F;
+        self.dac_component = self.dac_component.wrapping_add(1);
+        if self.dac_component as usize >= DAC_COMPONENTS {
+            self.dac_component = 0;
+            self.dac_write_index = self.dac_write_index.wrapping_add(1);
         }
     }
 
@@ -256,6 +304,85 @@ impl Vga {
             self.dac_write_index
         }
     }
+
+    /// Sequencer register value at `index` (diagnostics and mode detection).
+    pub const fn sequencer_reg(&self, index: u8) -> u8 {
+        self.sequencer[(index as usize) % SEQUENCER_REGS]
+    }
+
+    /// Graphics controller register value at `index`.
+    pub const fn graphics_reg(&self, index: u8) -> u8 {
+        self.graphics[(index as usize) % GRAPHICS_REGS]
+    }
+
+    /// CRTC register value at `index`.
+    pub const fn crtc_reg(&self, index: u8) -> u8 {
+        self.crtc[(index as usize) % CRTC_REGS]
+    }
+
+    /// Attribute controller register value at `index`.
+    pub const fn attribute_reg(&self, index: u8) -> u8 {
+        self.attribute[(index as usize) % ATTRIBUTE_REGS]
+    }
+
+    /// Single DAC palette entry converted from 6-bit DAC values to 8-bit RGB.
+    pub fn palette_entry(&self, index: u8) -> [u8; 3] {
+        let base = index as usize * DAC_COMPONENTS;
+        [
+            dac6_to_8(self.palette[base]),
+            dac6_to_8(self.palette[base + 1]),
+            dac6_to_8(self.palette[base + 2]),
+        ]
+    }
+
+    /// Full DAC palette converted from 6-bit DAC values to 8-bit RGB
+    /// (`256 * 3` bytes, R,G,B order).
+    pub fn palette_rgb(&self) -> [u8; PALETTE_BYTES] {
+        let mut out = [0u8; PALETTE_BYTES];
+        for (dst, raw) in out.iter_mut().zip(self.palette.iter()) {
+            *dst = dac6_to_8(*raw);
+        }
+        out
+    }
+
+    /// True for a 16-color planar mode (graphics mode with 256-color and
+    /// chain4 both off). Such modes are out of scope for v1 and must not be
+    /// treated as mode 13h.
+    pub fn is_planar(&self) -> bool {
+        (self.sequencer[4] & 0x08) == 0
+            && (self.graphics[5] & 0x40) == 0
+            && (self.attribute[0x10] & 0x01) != 0
+            && (self.attribute[0x10] & 0x40) == 0
+    }
+
+    /// Detects the standard VGA mode 13h: 320x200x8 linear at `0xA0000`.
+    ///
+    /// Uses the standard register programming (BIOS mode 13h): sequencer
+    /// memory mode `0x0E` (chain4 + odd/even disable + extended memory),
+    /// graphics mode `0x40` (256-color), graphics misc `0x05` (A0000 64K
+    /// window + graphics), attribute mode control `0x41` (graphics + 8-bit
+    /// color) and CRTC underline location `0x40` (doubleword addressing).
+    /// Planar modes are rejected.
+    pub fn mode_13h(&self) -> bool {
+        if self.is_planar() {
+            return false;
+        }
+        let mem_mode = self.sequencer[4];
+        let gfx_mode = self.graphics[5];
+        let gfx_misc = self.graphics[6];
+        let attr_mode = self.attribute[0x10];
+        (mem_mode & 0x0C) == 0x0C
+            && (gfx_mode & 0x40) != 0
+            && (gfx_misc & 0x0C) == 0x04
+            && (attr_mode & 0x41) == 0x41
+            && (self.crtc[0x14] & 0x40) != 0
+    }
+}
+
+/// Expands one 6-bit DAC component to 8 bits by bit replication.
+fn dac6_to_8(value: u8) -> u8 {
+    let v = value & 0x3F;
+    (v << 2) | (v >> 4)
 }
 
 impl Default for Vga {

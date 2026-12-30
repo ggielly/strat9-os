@@ -10,7 +10,8 @@ mod display;
 
 use alloc::vec;
 use display::{
-    copy_pixel_bytes, decode_source_pixel, hash_bytes, pointer_button_bits,
+    copy_pixel_bytes, decode_indexed_pixel, decode_source_pixel,
+    decode_source_pixel_with_palette, hash_bytes, pointer_button_bits,
     pointer_to_absolute_axis, pressed_insert, pressed_release_all, pressed_remove,
     scancode_to_linux_key, DisplayModel, HASH_OFFSET, MAX_PIXEL_HEIGHT, MAX_PIXEL_TILES,
     MAX_PIXEL_WIDTH, PIXEL_TILE,
@@ -272,6 +273,26 @@ fn decode_source_pixel_formats() {
     // 8 bpp needs a palette: unsupported.
     assert_eq!(decode_source_pixel(&[0x12], 8), None);
     assert_eq!(decode_source_pixel(&[0x12], 7), None);
+}
+
+#[test]
+fn decode_indexed_8bpp_uses_the_palette() {
+    let mut palette = [0u8; 768];
+    palette[7 * 3] = 0x12;
+    palette[7 * 3 + 1] = 0x34;
+    palette[7 * 3 + 2] = 0x56;
+    assert_eq!(decode_indexed_pixel(7, &palette), 0x0012_3456);
+    assert_eq!(
+        decode_source_pixel_with_palette(&[7], 8, &palette),
+        Some(0x0012_3456)
+    );
+    // The no-palette helper keeps reporting 8 bpp as unsupported.
+    assert_eq!(decode_source_pixel(&[7], 8), None);
+    // Direct-colour layouts delegate unchanged.
+    assert_eq!(
+        decode_source_pixel_with_palette(&0xF800u16.to_le_bytes(), 16, &palette),
+        Some(0x00FF_0000)
+    );
 }
 
 #[test]

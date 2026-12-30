@@ -115,6 +115,11 @@ const VGA_TEXT_GPA: u64 = 0xB8000;
 /// VGA text grid geometry synchronized in phase 1 (80×25 cells).
 const VGA_TEXT_COLS: u32 = 80;
 const VGA_TEXT_ROWS: u32 = 25;
+/// VGA mode 13h linear 8 bpp framebuffer base (guest physical).
+const VGA_MODE13H_GPA: u64 = 0xA0000;
+/// VGA mode 13h geometry (320×200, 8 bpp, linear).
+const VGA_MODE13H_WIDTH: u16 = 320;
+const VGA_MODE13H_HEIGHT: u16 = 200;
 /// BIOS data area cursor word (low byte = column, high byte = row).
 const BDA_CURSOR_GPA: u64 = 0x450;
 /// Maximum frames queued for the guest network device.
@@ -3182,17 +3187,32 @@ enum DisplaySyncSource {
     Off,
 }
 
-/// Hashes the visible VBE framebuffer into 64x64 tile hashes.
+/// Builds the `LfbConfig` of the standard VGA mode 13h (320x200x8 linear at
+/// `0xA0000`) so it can share the VBE framebuffer read/hash paths.
+fn mode_13h_config() -> LfbConfig {
+    LfbConfig {
+        base: VGA_MODE13H_GPA as u32,
+        width: VGA_MODE13H_WIDTH,
+        height: VGA_MODE13H_HEIGHT,
+        bpp: 8,
+        stride: u32::from(VGA_MODE13H_WIDTH),
+        len: u32::from(VGA_MODE13H_WIDTH) * u32::from(VGA_MODE13H_HEIGHT),
+        virt_width: VGA_MODE13H_WIDTH,
+        virt_height: VGA_MODE13H_HEIGHT,
+        format: PixelFormat::Indexed8,
+    }
+}
+
+/// Hashes the visible framebuffer into 64x64 tile hashes.
 ///
 /// The fixed LFB window is read through `read_guest_bytes` without taking
 /// `world.memory`; an unmapped window returns `None`. Visible content is
 /// assumed to start at `cfg.base` (the VBE model validates offsets but
 /// `LfbConfig` does not expose `x_offset`/`y_offset`, always zero for the
-/// modes supported in v1).
-fn hash_lfb(world: &World, cfg: &LfbConfig) -> Option<Vec<u64>> {
-    if cfg.format == PixelFormat::Indexed8 {
-        return None;
-    }
+/// modes supported in v1). Indexed 8 bpp rows are expanded to XRGB8888 with
+/// `palette` before hashing so palette changes invalidate the tiles.
+fn hash_lfb(world: &World, cfg: &LfbConfig, palette: &[u8; 768]) -> Option<Vec<u64>> {
+    let indexed = cfg.format == PixelFormat::Indexed8;
     let bpp_bytes = cfg.format.bytes_per_pixel() as usize;
     let width = cfg.width as u32;
     let height = cfg.height as u32;
@@ -3212,39 +3232,72 @@ fn hash_lfb(world: &World, cfg: &LfbConfig) -> Option<Vec<u64>> {
     let mut hashes = alloc::vec![display::HASH_OFFSET; count];
     let row_len = (width as usize).checked_mul(bpp_bytes)?;
     let mut row_buf = alloc::vec![0u8; row_len];
+    let mut row_xrgb = if indexed {
+        alloc::vec![0u8; (width as usize) * 4]
+    } else {
+        Vec::new()
+    };
+    let hash_bpp = if indexed { 4 } else { bpp_bytes };
     for y in 0..height {
         let gpa = (cfg.base as u64)
             .checked_add((y as u64).checked_mul(cfg.stride as u64)?)?;
         read_guest_bytes(world, gpa, &mut row_buf)?;
+        let row: &[u8] = if indexed {
+            for (pixel, index) in row_buf.iter().enumerate() {
+                let bytes = display::decode_indexed_pixel(*index, palette).to_le_bytes();
+                row_xrgb[pixel * 4..pixel * 4 + 4].copy_from_slice(&bytes);
+            }
+            &row_xrgb
+        } else {
+            &row_buf
+        };
         let ty = y / display::PIXEL_TILE;
         for tx in 0..tiles_x {
             let px = tx * display::PIXEL_TILE;
             let pixels_here = core::cmp::min(display::PIXEL_TILE, width - px) as usize;
-            let start = (px as usize) * bpp_bytes;
-            let end = start + pixels_here * bpp_bytes;
+            let start = (px as usize) * hash_bpp;
+            let end = start + pixels_here * hash_bpp;
             let index = (ty * tiles_x + tx) as usize;
-            hashes[index] = display::hash_bytes(hashes[index], &row_buf[start..end]);
+            hashes[index] = display::hash_bytes(hashes[index], &row[start..end]);
         }
     }
     Some(hashes)
+}
+
+/// Reads the 80x25 text grid and BDA cursor into a display sync source.
+fn read_text_source(world: &World) -> DisplaySyncSource {
+    let mut raw =
+        alloc::vec![0u8; (VGA_TEXT_COLS as usize) * (VGA_TEXT_ROWS as usize) * 2];
+    let mut cursor_raw = [0u8; 2];
+    let cells_available = read_guest_bytes(world, VGA_TEXT_GPA, &mut raw).is_some();
+    let cursor_available = cells_available
+        && read_guest_bytes(world, BDA_CURSOR_GPA, &mut cursor_raw).is_some();
+    DisplaySyncSource::Text {
+        raw,
+        cursor_raw,
+        cells_available,
+        cursor_available,
+    }
 }
 
 /// Synchronizes the display model of a world from its guest memory.
 ///
 /// When the machine VBE model reports a supported LFB mode (`vbe::config`),
 /// the visible framebuffer at the fixed `LFB_BASE` window is hashed in 64x64
-/// tiles and the model switches to pixel mode. Otherwise (VBE disabled) the
-/// 80x25 VGA text grid at GPA `0xB8000` and the cursor word at BDA `0x450`
-/// are read as before. A VBE config exists but the LFB is unmapped (or uses
-/// unsupported 8 bpp palette mode) puts the model OFF.
+/// tiles and the model switches to pixel mode. A VBE 8 bpp indexed mode is
+/// decoded to XRGB8888 through the VGA DAC palette. When VBE is disabled,
+/// a programmed VGA mode 13h (`vga.mode_13h`) reads the 320x200 linear
+/// framebuffer at `0xA0000` with the same palette; otherwise (or when
+/// `0xA0000` is unmapped) the 80x25 VGA text grid at GPA `0xB8000` and the
+/// cursor word at BDA `0x450` are read. A VBE config whose LFB is unmapped
+/// puts the model OFF.
 ///
-/// Scope: v1 targets x86 16/32-bit BIOS guests; Windows/UEFI/OVMF are out of
-/// scope. The boot path (phase 0) maps `LFB_BASE` before `START`. Lock order
-/// is WORLDS -> runtime; guest rows are read under WORLDS only (no runtime
-/// lock held while hashing) and never allocate a full framebuffer copy.
+/// Scope: v1 targets x86 16/32-bit BIOS guests (text, VBE and mode 13h);
+/// planar 16-color modes and Windows/UEFI/OVMF are out of scope. The boot
+/// path (phase 0) maps `LFB_BASE` before `START`. Lock order is WORLDS ->
+/// runtime; guest rows are read under WORLDS only (no runtime lock held
+/// while hashing) and never allocate a full framebuffer copy.
 pub fn sync_display_text(world_id: u64) -> Result<(), VmError> {
-    let mut raw = alloc::vec![0u8; (VGA_TEXT_COLS as usize) * (VGA_TEXT_ROWS as usize) * 2];
-    let mut cursor_raw = [0u8; 2];
     let (runtime, source) = {
         let worlds = WORLDS.lock();
         let world = worlds.get(&world_id).ok_or(VmError::Unknown)?;
@@ -3252,31 +3305,37 @@ pub fn sync_display_text(world_id: u64) -> Result<(), VmError> {
             return Err(VmError::Unknown);
         }
         let runtime = Arc::clone(&world.runtime);
-        let vbe_cfg = runtime.lock().machine.devices().vbe.config();
+        let (vbe_cfg, palette, mode13h) = {
+            let rt = runtime.lock();
+            let devices = rt.machine.devices();
+            let cfg = devices.vbe.config();
+            let palette = devices.vga.palette_rgb();
+            let mode13h = cfg.is_none() && devices.vga.mode_13h();
+            (cfg, palette, mode13h)
+        };
         let source = if let Some(cfg) = vbe_cfg {
-            if cfg.format == PixelFormat::Indexed8 {
-                DisplaySyncSource::Off
-            } else {
-                match hash_lfb(world, &cfg) {
-                    Some(tiles) => DisplaySyncSource::Pixels {
-                        width: cfg.width as u32,
-                        height: cfg.height as u32,
-                        stride: (cfg.width as u32).saturating_mul(4),
-                        tiles,
-                    },
-                    None => DisplaySyncSource::Off,
-                }
+            match hash_lfb(world, &cfg, &palette) {
+                Some(tiles) => DisplaySyncSource::Pixels {
+                    width: cfg.width as u32,
+                    height: cfg.height as u32,
+                    stride: (cfg.width as u32).saturating_mul(4),
+                    tiles,
+                },
+                None => DisplaySyncSource::Off,
+            }
+        } else if mode13h {
+            let cfg = mode_13h_config();
+            match hash_lfb(world, &cfg, &palette) {
+                Some(tiles) => DisplaySyncSource::Pixels {
+                    width: cfg.width as u32,
+                    height: cfg.height as u32,
+                    stride: (cfg.width as u32).saturating_mul(4),
+                    tiles,
+                },
+                None => read_text_source(world),
             }
         } else {
-            let cells_available = read_guest_bytes(world, VGA_TEXT_GPA, &mut raw).is_some();
-            let cursor_available = cells_available
-                && read_guest_bytes(world, BDA_CURSOR_GPA, &mut cursor_raw).is_some();
-            DisplaySyncSource::Text {
-                raw,
-                cursor_raw,
-                cells_available,
-                cursor_available,
-            }
+            read_text_source(world)
         };
         (runtime, source)
     };
@@ -3346,6 +3405,7 @@ pub fn display_info(world_id: u64, out: &mut VmmDisplayInfo) -> Result<(), VmErr
 fn read_pixel_rect(
     world: &World,
     cfg: &LfbConfig,
+    palette: &[u8; 768],
     req: &VmmDisplayReadRequest,
     model_width: u32,
     model_height: u32,
@@ -3362,10 +3422,7 @@ fn read_pixel_rect(
     if right > model_width || bottom > model_height {
         return None;
     }
-    if cfg.format == PixelFormat::Indexed8
-        || cfg.width as u32 != model_width
-        || cfg.height as u32 != model_height
-    {
+    if cfg.width as u32 != model_width || cfg.height as u32 != model_height {
         return None;
     }
     let src_bpp = cfg.format.bytes_per_pixel() as usize;
@@ -3404,7 +3461,11 @@ fn read_pixel_rect(
         let slice = &mut src_row[..len];
         read_guest_bytes(world, gpa, slice)?;
         for chunk in slice.chunks_exact(src_bpp) {
-            pixels.push(display::decode_source_pixel(chunk, cfg.format.bpp())?);
+            pixels.push(display::decode_source_pixel_with_palette(
+                chunk,
+                cfg.format.bpp(),
+                palette,
+            )?);
         }
     }
     display::copy_pixel_bytes(&pixels, skip, &mut out[..count])
@@ -3417,9 +3478,10 @@ fn read_pixel_rect(
 /// by the syscall layer) and bounds the rectangle to the grid or framebuffer.
 /// In text mode bytes are copied from the row-major cell payload; in pixel
 /// mode XRGB8888 bytes are decoded from the guest LFB (`stride`-aware, 32/24/
-/// 16/15 bpp) rectangle row by row. `req.offset` is a byte offset into the
-/// rectangle payload and may fall in the middle of a cell or pixel, limited
-/// by `out.len()` and [`VMM_DISPLAY_MAX_READ`].
+/// 16/15 bpp, and 8 bpp indexed through the VGA DAC palette) or from the VGA
+/// mode 13h framebuffer at `0xA0000`, rectangle row by row. `req.offset` is
+/// a byte offset into the rectangle payload and may fall in the middle of a
+/// cell or pixel, limited by `out.len()` and [`VMM_DISPLAY_MAX_READ`].
 pub fn display_read(
     world_id: u64,
     req: &VmmDisplayReadRequest,
@@ -3435,7 +3497,7 @@ pub fn display_read(
     }
     let runtime_arc = Arc::clone(&world.runtime);
     let limit = core::cmp::min(out.len(), VMM_DISPLAY_MAX_READ as usize);
-    let (model_width, model_height, cfg) = {
+    let (model_width, model_height, cfg, palette) = {
         let runtime = runtime_arc.lock();
         if req.seq != runtime.display.seq() {
             return Err(VmError::Busy);
@@ -3453,11 +3515,21 @@ pub fn display_read(
                 )
                 .ok_or(VmError::Map(MapError::InvalidRange));
             }
-            VMM_DISPLAY_MODE_PIXELS => (
-                runtime.display.width(),
-                runtime.display.height(),
-                runtime.machine.devices().vbe.config(),
-            ),
+            VMM_DISPLAY_MODE_PIXELS => {
+                let devices = runtime.machine.devices();
+                let cfg = match devices.vbe.config() {
+                    Some(cfg) => Some(cfg),
+                    None if devices.vga.mode_13h() => Some(mode_13h_config()),
+                    None => None,
+                };
+                let palette = devices.vga.palette_rgb();
+                (
+                    runtime.display.width(),
+                    runtime.display.height(),
+                    cfg,
+                    palette,
+                )
+            }
             _ => return Err(VmError::Map(MapError::InvalidRange)),
         }
     };
@@ -3465,6 +3537,7 @@ pub fn display_read(
     read_pixel_rect(
         world,
         &cfg,
+        &palette,
         req,
         model_width,
         model_height,
