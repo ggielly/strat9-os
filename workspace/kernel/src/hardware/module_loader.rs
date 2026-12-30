@@ -118,6 +118,66 @@ fn parse_section(bytes: &[u8], idx: usize) -> Option<Section> {
     })
 }
 
+/// RAII cleanup for a partially mapped module image: unmaps and frees every
+/// page/frame unless disarmed after the module is fully registered.
+#[cfg(target_arch = "x86_64")]
+struct MappedModule {
+    base: u64,
+    frames: Vec<u64>,
+    mapped: Vec<bool>,
+    released: Vec<bool>,
+    armed: bool,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Drop for MappedModule {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        use crate::arch::xshim::{PhysAddr, VirtAddr};
+        use crate::memory::paging::unmap_page_kernel;
+        use crate::x86_crate_shim::structures::paging::Page;
+        let mut unmapped_any = false;
+        let mut to_free: Vec<u64> = Vec::new();
+        for i in 0..self.frames.len() {
+            if self.released[i] {
+                continue;
+            }
+            let phys = self.frames[i];
+            if self.mapped[i] {
+                let page = Page::containing_address(VirtAddr::new(
+                    self.base + (i as u64) * 4096,
+                ));
+                if unmap_page_kernel(page).is_ok() {
+                    self.mapped[i] = false;
+                    unmapped_any = true;
+                    to_free.push(phys);
+                }
+                // If unmap failed the page may still be mapped: leak the frame
+                // rather than risk freeing memory still reachable by the CPU.
+            } else {
+                to_free.push(phys);
+            }
+        }
+        if !to_free.is_empty() {
+            crate::sync::with_irqs_disabled(|token| {
+                for phys in to_free {
+                    let frame =
+                        crate::memory::PhysFrame::containing_address(PhysAddr::new(phys));
+                    crate::memory::free_frame(token, frame);
+                }
+            });
+        }
+        if unmapped_any {
+            crate::memory::shootdown_range(
+                self.base,
+                self.base + (self.frames.len() as u64) * 4096,
+            );
+        }
+    }
+}
+
 /// Load a signed kernel module envelope and queue its init symbol.
 pub fn load_signed_module(name: &'static str, bytes: &[u8]) -> Result<u64, &'static str> {
     if bytes.len() < ENVELOPE_HEADER + 64 || &bytes[0..4] != b"KMOD" {
@@ -211,34 +271,31 @@ pub fn load_elf_module(name: &'static str, bytes: &[u8]) -> Result<u64, &'static
             return Err(err);
         }
 
+        // From here on every early return must unmap and free the pages/frames
+        // and flush stale TLB entries; the guard disarms only on success.
+        let mut image = MappedModule {
+            base,
+            frames,
+            mapped: alloc::vec![false; pages],
+            released: alloc::vec![false; pages],
+            armed: true,
+        };
         let rw_nx = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
-        let mut mapped = 0usize;
-        for (i, phys) in frames.iter().enumerate() {
+        for i in 0..pages {
+            let phys = image.frames[i];
             let va = base + (i as u64) * 4096;
             let page = Page::containing_address(VirtAddr::new(va));
             let frame = X86PhysFrame::<Size4KiB>::containing_address(
-                crate::arch::xshim::PhysAddr::new(*phys),
+                crate::arch::xshim::PhysAddr::new(phys),
             );
             if let Err(err) = map_page_kernel(page, frame, rw_nx) {
-                for j in 0..mapped {
-                    let p = Page::containing_address(VirtAddr::new(base + (j as u64) * 4096));
-                    let _ = unmap_page_kernel(p);
-                }
-                crate::sync::with_irqs_disabled(|token| {
-                    for p in frames {
-                        let f = crate::memory::PhysFrame::containing_address(
-                            crate::arch::xshim::PhysAddr::new(p),
-                        );
-                        crate::memory::free_frame(token, f);
-                    }
-                });
                 return Err(err);
             }
-            mapped += 1;
+            image.mapped[i] = true;
         }
 
         // Zero the whole range from the HHDM side so NOBITS and padding are clean.
-        for phys in &frames {
+        for phys in &image.frames {
             let dst = crate::memory::phys_to_virt(*phys) as *mut u8;
             // SAFETY: freshly allocated 4 KiB frame, HHDM mapped.
             unsafe { core::ptr::write_bytes(dst, 0, 4096) };
@@ -260,6 +317,7 @@ pub fn load_elf_module(name: &'static str, bytes: &[u8]) -> Result<u64, &'static
             }
         }
 
+        let mut init_symbol: Option<u64> = None;
         if let Some((symtab_idx, symtab)) = sections.iter().enumerate().find(|(_, s)| s.sh_type == SHT_SYMTAB) {
             let strtab = sections
                 .get(symtab.sh_link as usize)
@@ -370,8 +428,27 @@ pub fn load_elf_module(name: &'static str, bytes: &[u8]) -> Result<u64, &'static
             }
             for (i, flags) in page_flags.into_iter().enumerate() {
                 let page = Page::containing_address(VirtAddr::new(base + (i as u64) * 4096));
-                let frame = unmap_page_kernel(page).map_err(|_| "unmap module page")?;
-                map_page_kernel(page, frame, flags).map_err(|_| "remap module page")?;
+                let frame = match unmap_page_kernel(page) {
+                    Ok(frame) => {
+                        image.mapped[i] = false;
+                        frame
+                    }
+                    Err(_) => return Err("unmap module page"),
+                };
+                if let Err(err) = map_page_kernel(page, frame, flags) {
+                    // The page is currently unmapped: free this frame exactly
+                    // once and mark it released so Drop does not double-free it.
+                    let phys = image.frames[i];
+                    image.released[i] = true;
+                    crate::sync::with_irqs_disabled(|token| {
+                        let frame = crate::memory::PhysFrame::containing_address(
+                            crate::arch::xshim::PhysAddr::new(phys),
+                        );
+                        crate::memory::free_frame(token, frame);
+                    });
+                    return Err(err);
+                }
+                image.mapped[i] = true;
             }
             crate::memory::shootdown_range(base, base + total);
 
@@ -386,17 +463,20 @@ pub fn load_elf_module(name: &'static str, bytes: &[u8]) -> Result<u64, &'static
                 let name_str = cstr(strtab_bytes, st_name).unwrap_or("");
                 if name_str == "init" || name_str == "module_init" {
                     if let Some(addr) = symvals.get(i).copied().flatten() {
-                        PENDING_INITS.lock().push((name, addr));
+                        init_symbol = Some(addr);
                         break;
                     }
                 }
             }
         }
 
-        if let Ok(info) = module::validate_image(bytes) {
-            let _ = info;
+        module::validate_image(bytes)?;
+        module::register_loadable(name, bytes)
+            .map_err(|_| "module registration failed")?;
+        if let Some(addr) = init_symbol {
+            PENDING_INITS.lock().push((name, addr));
         }
-        let _ = module::register_loadable(name, bytes);
+        image.armed = false;
         Ok(base)
     }
 }
