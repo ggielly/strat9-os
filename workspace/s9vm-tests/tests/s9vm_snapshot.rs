@@ -291,17 +291,28 @@ fn full_snapshot_roundtrips_all_state() {
     let snapshot = sample_snapshot();
     let bytes = snapshot.encode().expect("encodes");
     let decoded = WorldSnapshot::decode(&bytes).expect("decodes");
-    assert_eq!(decoded, snapshot);
+    // HPA is never serialized: decoded entries carry a zero placeholder and
+    // the VM rebuilds the host mapping from guest memory on restore.
+    let mut expected = snapshot.clone();
+    for domain in &mut expected.iommu.domains {
+        for entry in &mut domain.entries {
+            entry.hpa = 0;
+        }
+    }
+    assert_eq!(decoded, expected);
+    let expected_iommu = expected.iommu.clone();
     assert_eq!(decoded.vcpus.len(), 2);
     assert_eq!(decoded.memory[0].data.len(), 4096);
     assert_eq!(decoded.memory[0].data[0x123], 0x23);
     assert_eq!(decoded.devices[0].data, b"device-blob");
-    assert_eq!(decoded.iommu, snapshot.iommu);
     assert_eq!(decoded.iommu.domains[0].entries[1].size, LeafSize::Page2M);
     assert_eq!(decoded.iommu.passthrough, snapshot.iommu.passthrough);
+    let mut other_hpa = snapshot.clone();
+    other_hpa.iommu.domains[0].entries[0].hpa = 0x80_0000;
+    assert_eq!(other_hpa.encode().expect("encodes"), bytes);
     // The decoded IOMMU snapshot rebuilds a working model.
     let model = iommu::IommuModel::from_snapshot(&decoded.iommu).expect("valid iommu");
-    assert_eq!(model.snapshot(), snapshot.iommu);
+    assert_eq!(model.snapshot(), expected_iommu);
     // Local APIC state and pending IPI survive restoration.
     let apic0 = decoded.vcpus[0].restore_apic();
     assert_eq!(apic0.apic_id(), 0);
@@ -580,7 +591,13 @@ fn cpu_state_dto_rejects_invalid_mutations() {
 #[test]
 fn cpu_state_dto_validates_cross_invariants() {
     let base = sample_cpu();
-    // Long mode without paging.
+    // LME=1 with paging off and LMA=0 is a valid transient state.
+    let mut transient = base.clone();
+    transient.cr0 &= !(1 << 31);
+    transient.efer &= !(1 << 10);
+    transient.msr.efer = transient.efer;
+    assert!(transient.encode().is_ok());
+    // LMA=1 without paging is impossible.
     let mut invalid = base.clone();
     invalid.cr0 &= !(1 << 31);
     invalid.msr.efer = invalid.efer;

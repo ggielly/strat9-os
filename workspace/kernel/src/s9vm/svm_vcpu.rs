@@ -449,12 +449,14 @@ impl SvmVcpu {
         msr: &MsrStateSnapshot,
         fpu: &FpuStateSnapshot,
     ) -> Result<(), crate::s9vm::vcpu::VcpuError> {
-        self.msr
-            .restore(msr)
+        msr.validate()
             .map_err(|_| crate::s9vm::vcpu::VcpuError::InvalidCpuState)?;
         if !self.fpu.restore(fpu) {
             return Err(crate::s9vm::vcpu::VcpuError::InvalidCpuState);
         }
+        self.msr
+            .restore(msr)
+            .map_err(|_| crate::s9vm::vcpu::VcpuError::InvalidCpuState)?;
         self.sync_msr_state();
         Ok(())
     }

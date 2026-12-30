@@ -96,6 +96,7 @@ static VMM_LIFECYCLE: spin::Mutex<()> = spin::Mutex::new(());
 enum PendingDestroy {
     World(u64),
     Vcpu(u64),
+    Migration(u64),
 }
 
 // More than the maximum number of world + vCPU objects. The queue is fixed-size
@@ -152,6 +153,7 @@ pub(crate) fn defer_resource_destroy(resource_type: ResourceType, resource: u64)
     let pending = match resource_type {
         ResourceType::Vmm => PendingDestroy::World(resource),
         ResourceType::Vcpu => PendingDestroy::Vcpu(resource),
+        ResourceType::VmmMigration => PendingDestroy::Migration(resource),
         _ => return,
     };
     if PENDING_DESTROYS.lock().push_back(pending).is_err() {
@@ -227,6 +229,10 @@ pub fn drain_pending_destruction() {
                     None
                 }
             },
+            PendingDestroy::Migration(session) => {
+                vm::migration_handle_closed(session);
+                None
+            }
         };
         if let Some(pending) = retry {
             requeue_pending_destroy(pending);
@@ -235,8 +241,14 @@ pub fn drain_pending_destruction() {
 }
 
 fn destroy_world_bounded(world: u64) -> Result<(), SyscallError> {
+    let migration_session = vm::migration_session_of(world);
     match vm::destroy_timeout(world, DESTROY_TIMEOUT_NS) {
-        Some(_) => Ok(()),
+        Some(_) => {
+            if let Some(session) = migration_session {
+                revoke_resource_handles(ResourceType::VmmMigration, &[session]);
+            }
+            Ok(())
+        }
         None if vm::get(world).is_some() => Err(SyscallError::TimedOut),
         None => Err(SyscallError::NotFound),
     }
@@ -252,13 +264,20 @@ fn destroy_vcpu_bounded(vcpu: u64) -> Result<(), SyscallError> {
     }
 }
 
-fn revoke_vcpu_handles(vcpus: &[u64]) {
+fn revoke_resource_handles(resource_type: ResourceType, resources: &[u64]) {
+    if resources.is_empty() {
+        return;
+    }
     let Some(task) = current_task_clone() else {
         return;
     };
     // SAFETY: the capability table is internally synchronized.
     let capabilities = unsafe { &*task.process.capabilities.get() };
-    let _ = capabilities.remove_resources(ResourceType::Vcpu, vcpus);
+    let _ = capabilities.remove_resources(resource_type, resources);
+}
+
+fn revoke_vcpu_handles(vcpus: &[u64]) {
+    revoke_resource_handles(ResourceType::Vcpu, vcpus);
 }
 
 /// Installs a capability in the current task and returns its handle.
@@ -1426,7 +1445,12 @@ pub fn sys_vmm_snapshot_export(
         ..CapPermissions::none()
     };
     let world = vmm_world(vmm_handle, required)?;
-    let bytes = vm::export_snapshot(world).ok_or(SyscallError::Busy)?;
+    let bytes = vm::export_snapshot(world).map_err(|error| match error {
+        vm::SnapshotExportError::Unknown => SyscallError::NotFound,
+        vm::SnapshotExportError::NotStopped => SyscallError::Busy,
+        vm::SnapshotExportError::TooLarge => SyscallError::Range,
+        vm::SnapshotExportError::InvalidState => SyscallError::InvalidArgument,
+    })?;
     let needed = bytes.len() as u64;
     if buf_ptr == 0 || len == 0 {
         return Ok(needed);
@@ -1618,6 +1642,7 @@ return Ok(0);
 if out.copy_from(&buffer[..count]) != count {
 return Err(SyscallError::Fault);
 }
+vm::migration_read_commit(session, count).map_err(map_migration_error)?;
 Ok(count as u64)
 }
 

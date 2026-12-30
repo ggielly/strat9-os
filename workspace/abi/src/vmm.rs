@@ -482,8 +482,8 @@ static_assertions::const_assert_eq!(core::mem::align_of::<VmmIommuPassthrough>()
 
 /// Maximum encoded snapshot size exchanged by the snapshot syscalls.
 pub const VMM_SNAPSHOT_MAX_BYTES: u64 = 16 * 1024 * 1024;
-/// Snapshot format version carried in the stream header.
-pub const VMM_SNAPSHOT_FORMAT_VERSION: u32 = 7;
+/// Snapshot format version carried in the stream header (8 omits HPA).
+pub const VMM_SNAPSHOT_FORMAT_VERSION: u32 = 8;
 
 /// Summary of a snapshot stream (introspection ABI).
 #[repr(C)]
@@ -581,7 +581,8 @@ pub struct VmmMigrationCtl {
 static_assertions::assert_eq_size!(VmmMigrationCtl, [u8; 16]);
 static_assertions::const_assert_eq!(core::mem::align_of::<VmmMigrationCtl>(), 8);
 
-/// Stream header exchanged by source and target.
+/// Reserved migration stream header (v1 carries progress in
+/// [`VmmMigrationStatus`] and does not put this record on the wire).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VmmMigrationHeader {
@@ -653,7 +654,7 @@ mod tests {
         assert_eq!(VMM_ABI_VERSION, 7);
         assert_eq!(VMM_MODULE_MAX_BYTES, 16 * 1024 * 1024);
         assert_eq!(VMM_SNAPSHOT_MAX_BYTES, 16 * 1024 * 1024);
-        assert_eq!(VMM_SNAPSHOT_FORMAT_VERSION, 7);
+        assert_eq!(VMM_SNAPSHOT_FORMAT_VERSION, 8);
         assert_eq!(VMM_MIGRATION_VERSION, 1);
     }
 }

@@ -1976,12 +1976,13 @@ impl Vcpu {
         msr: &MsrStateSnapshot,
         fpu: &FpuStateSnapshot,
     ) -> Result<(), VcpuError> {
-        self.msr
-            .restore(msr)
-            .map_err(|_| VcpuError::InvalidCpuState)?;
+        msr.validate().map_err(|_| VcpuError::InvalidCpuState)?;
         if !self.fpu.restore(fpu) {
             return Err(VcpuError::InvalidCpuState);
         }
+        self.msr
+            .restore(msr)
+            .map_err(|_| VcpuError::InvalidCpuState)?;
         Ok(())
     }
 

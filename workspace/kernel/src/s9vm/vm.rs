@@ -724,11 +724,15 @@ struct World {
     migration_session: u64,
     /// Source stream or target reassembly buffer.
     migration_buffer: Vec<u8>,
+    /// True once the source snapshot has been prepared and may be read.
+    migration_prepared: bool,
     /// Guest ranges pinned for out-of-lock migration copies.
     migration_pins: MemoryPins,
     /// Bytes transferred through the migration stream.
     migration_transferred: u64,
-    /// Source stream checksum.
+    /// Total stream size (kept after buffer cleanup).
+    migration_total_bytes: u64,
+    /// Stream checksum (kept after buffer cleanup).
     migration_checksum: u32,
     paused_before_migration: bool,
     state_before_migration: u32,
@@ -911,8 +915,10 @@ pub fn create(name: &[u8], silo_id: u32) -> Option<WorldRecord> {
             migration: MigrationPhase::None,
             migration_session: 0,
             migration_buffer: Vec::new(),
+            migration_prepared: false,
             migration_pins: MemoryPins::new(),
             migration_transferred: 0,
+            migration_total_bytes: 0,
             migration_checksum: 0,
             paused_before_migration: false,
             state_before_migration: strat9_abi::vmm::state::CREATED,
@@ -5597,6 +5603,19 @@ pub fn debug_translate(id: u64, gpa: u64) -> Option<u64> {
     memory_ref
 }
 
+/// Failure of [`export_snapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotExportError {
+    /// Unknown world identifier.
+    Unknown,
+    /// vCPUs are active, memory/IOMMU busy or the world is closing/migrating.
+    NotStopped,
+    /// World state is not encodable.
+    InvalidState,
+    /// Encoded snapshot (including device/disk state) exceeds the bounded size.
+    TooLarge,
+}
+
 /// Failure of [`restore_snapshot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotRestoreError {
@@ -5615,25 +5634,24 @@ pub enum SnapshotRestoreError {
 /// The snapshot contains the world name, command line, every vCPU register
 /// block, complete guest CPU state (including MSR shadows and guest FPU/XSAVE
 /// state) and local APIC state, every mapped guest memory region, the device
-/// model state blob and the IOMMU model. Returns `None` when the world does
-/// not exist, is closing, has an active `RUN`, or memory / IOMMU work is in
-/// progress.
-pub fn export_snapshot(world_id: u64) -> Option<Vec<u8>> {
+/// model state blob and the guest-visible IOMMU model (never host physical
+/// addresses).
+pub fn export_snapshot(world_id: u64) -> Result<Vec<u8>, SnapshotExportError> {
     let worlds = WORLDS.lock();
-    let world = worlds.get(&world_id)?;
+    let world = worlds.get(&world_id).ok_or(SnapshotExportError::Unknown)?;
     if world.closing
         || world.active_runs != 0
         || world.memory_busy
         || world.iommu_busy
         || migration_blocks_mutations(world)
     {
-        return None;
+        return Err(SnapshotExportError::NotStopped);
     }
     encode_world_snapshot(world)
 }
 
 /// Encodes a quiescent world without checking the migration phase.
-fn encode_world_snapshot(world: &World) -> Option<Vec<u8>> {
+fn encode_world_snapshot(world: &World) -> Result<Vec<u8>, SnapshotExportError> {
     let mut snapshot = WorldSnapshot::new();
     snapshot.name = world.record.name_slice().to_vec();
     snapshot.silo_id = world.record.silo_id;
@@ -5666,15 +5684,21 @@ fn encode_world_snapshot(world: &World) -> Option<Vec<u8>> {
     }
     if let Some(memory) = world.memory.as_ref() {
         for region in memory.map.regions() {
-            let len = usize::try_from(region.len).ok()?;
+            let len = usize::try_from(region.len)
+                .map_err(|_| SnapshotExportError::InvalidState)?;
             if len > crate::s9vm::snapshot::MAX_REGION_BYTES {
-                return None;
+                return Err(SnapshotExportError::TooLarge);
             }
             let mut data = Vec::with_capacity(len);
             let mut offset = 0usize;
             while offset < len {
-                let gpa = region.gpa.checked_add(offset as u64)?;
-                let hpa = memory.translate(gpa)?;
+                let gpa = region
+                    .gpa
+                    .checked_add(offset as u64)
+                    .ok_or(SnapshotExportError::InvalidState)?;
+                let hpa = memory
+                    .translate(gpa)
+                    .ok_or(SnapshotExportError::InvalidState)?;
                 let count = core::cmp::min(crate::s9vm::mmu::PAGE_SIZE as usize, len - offset);
                 // SAFETY: `hpa` belongs to a guest frame of this world and is
                 // mapped through the HHDM; `count` stays inside that page.
@@ -5701,7 +5725,10 @@ fn encode_world_snapshot(world: &World) -> Option<Vec<u8>> {
         });
     }
     snapshot.iommu = world.iommu.snapshot();
-    snapshot.encode().ok()
+    snapshot.encode().map_err(|error| match error {
+        SnapshotError::LimitExceeded => SnapshotExportError::TooLarge,
+        _ => SnapshotExportError::InvalidState,
+    })
 }
 
 /// Restores a snapshot exported by [`export_snapshot`] into a stopped world.
@@ -5723,6 +5750,24 @@ pub fn restore_snapshot(world_id: u64, bytes: &[u8]) -> Result<u32, SnapshotRest
     restore_world_snapshot(world, &snapshot)
 }
 
+fn leaf_hpa(memory: Option<&WorldMemory>, gpa: u64, size: u64) -> Option<u64> {
+    let memory = memory?;
+    let hpa = memory.translate(gpa)?;
+    if hpa % size != 0 {
+        return None;
+    }
+    let mut offset = 0u64;
+    while offset < size {
+        let page_gpa = gpa.checked_add(offset)?;
+        let page_hpa = hpa.checked_add(offset)?;
+        if memory.translate(page_gpa) != Some(page_hpa) {
+            return None;
+        }
+        offset += crate::s9vm::mmu::PAGE_SIZE as u64;
+    }
+    Some(hpa)
+}
+
 fn restore_world_snapshot(
     world: &mut World,
     snapshot: &WorldSnapshot,
@@ -5736,7 +5781,27 @@ fn restore_world_snapshot(
     }
     // Validate every section before any mutation so a failed restore leaves
     // the world exactly as it was.
-    let restored_iommu = IommuModel::from_snapshot(&snapshot.iommu)
+    let mut device_blob: Option<&[u8]> = None;
+    for device in &snapshot.devices {
+        if device.id != crate::s9vm::emulate::DEVICE_STATE_ID || device.data.is_empty() {
+            return Err(SnapshotRestoreError::LayoutMismatch);
+        }
+        if device_blob.is_some() {
+            return Err(SnapshotRestoreError::LayoutMismatch);
+        }
+        device_blob = Some(&device.data);
+    }
+    let Some(device_blob) = device_blob else {
+        return Err(SnapshotRestoreError::LayoutMismatch);
+    };
+    let mut iommu_snapshot = snapshot.iommu.clone();
+    for domain in &mut iommu_snapshot.domains {
+        for entry in &mut domain.entries {
+            entry.hpa = leaf_hpa(world.memory.as_ref(), entry.gpa, entry.size.bytes())
+                .ok_or(SnapshotRestoreError::LayoutMismatch)?;
+        }
+    }
+    let restored_iommu = IommuModel::from_snapshot(&iommu_snapshot)
         .map_err(|_| SnapshotRestoreError::LayoutMismatch)?;
     if world.vcpus.len() != snapshot.vcpus.len() {
         return Err(SnapshotRestoreError::LayoutMismatch);
@@ -5777,18 +5842,9 @@ fn restore_world_snapshot(
             }
         }
     }
-    let mut device_blob: Option<&[u8]> = None;
-    for device in &snapshot.devices {
-        if device.id == crate::s9vm::emulate::DEVICE_STATE_ID {
-            if device_blob.is_some() {
-                return Err(SnapshotRestoreError::LayoutMismatch);
-            }
-            device_blob = Some(&device.data);
-        }
-    }
-    if let Some(blob) = device_blob {
+    {
         let mut runtime = world.runtime.lock();
-        if !runtime.machine.devices_mut().restore_state(blob) {
+        if !runtime.machine.devices_mut().restore_state(device_blob) {
             return Err(SnapshotRestoreError::LayoutMismatch);
         }
     }
@@ -5900,15 +5956,30 @@ fn restore_paused_state(world: &mut World) {
     world.control.store(control, Ordering::Release);
 }
 
+fn clear_migration_payload(world: &mut World) {
+    world.migration_buffer.clear();
+    world.migration_pins.clear();
+    world.migration_prepared = false;
+}
+
 fn reset_source_session(world: &mut World) -> Vec<Arc<WaitQueue>> {
     world.migration = MigrationPhase::None;
     world.migration_session = 0;
     world.migration_buffer = Vec::new();
+    world.migration_prepared = false;
     world.migration_pins.clear();
     world.migration_transferred = 0;
+    world.migration_total_bytes = 0;
     world.migration_checksum = 0;
     restore_paused_state(world);
     vcpu_run_waiters(world)
+}
+
+/// Migration session bound to a world, if any.
+pub fn migration_session_of(world_id: u64) -> Option<u64> {
+    let worlds = WORLDS.lock();
+    let session = worlds.get(&world_id)?.migration_session;
+    (session != 0).then_some(session)
 }
 
 /// Opens a cold local migration session and returns its identifier.
@@ -5938,6 +6009,10 @@ pub fn migration_open(world_id: u64, direction: u32) -> Result<u64, MigrationCon
     if world.memory_busy
         || world.iommu_busy
         || world.active_runs != 0
+        || world
+            .vcpus
+            .iter()
+            .any(|slot| slot.run_requested || slot.run_in_flight || slot.in_guest)
         || world.runtime.lock().machine_checked_out
     {
         return Err(MigrationControlError::Busy);
@@ -5955,8 +6030,10 @@ pub fn migration_open(world_id: u64, direction: u32) -> Result<u64, MigrationCon
         MigrationPhase::Target(TargetPhase::Reserved)
     };
     world.migration_buffer.clear();
+    world.migration_prepared = false;
     world.migration_pins.clear();
     world.migration_transferred = 0;
+    world.migration_total_bytes = 0;
     world.migration_checksum = 0;
     world.control.fetch_or(WORLD_MIGRATING, Ordering::Release);
     let wakes = vcpu_run_waiters(world);
@@ -6060,12 +6137,10 @@ fn migration_freeze(session: u64) -> Result<(), MigrationControlError> {
                     .map_err(|_| MigrationControlError::InvalidState)?;
             }
         }
-        let bytes =
-            encode_world_snapshot(world).ok_or(MigrationControlError::InvalidState)?;
-        if bytes.len() as u64 > VMM_SNAPSHOT_MAX_BYTES {
-            return Err(MigrationControlError::InvalidArgument);
-        }
-        Ok(bytes)
+        encode_world_snapshot(world).map_err(|error| match error {
+            SnapshotExportError::TooLarge => MigrationControlError::InvalidArgument,
+            _ => MigrationControlError::InvalidState,
+        })
     })();
     let bytes = match prepared {
         Ok(bytes) => bytes,
@@ -6077,8 +6152,10 @@ fn migration_freeze(session: u64) -> Result<(), MigrationControlError> {
         }
     };
     world.migration_checksum = crate::s9vm::snapshot::fnv1a(&bytes);
+    world.migration_total_bytes = bytes.len() as u64;
     world.migration_transferred = 0;
     world.migration_buffer = bytes;
+    world.migration_prepared = true;
     Ok(())
 }
 
@@ -6101,8 +6178,8 @@ fn migration_validate(session: u64) -> Result<(), MigrationControlError> {
                 .abort()
                 .map_err(|_| MigrationControlError::InvalidState)?,
         );
-        world.migration_buffer.clear();
-        world.migration_pins.clear();
+        clear_migration_payload(world);
+        restore_paused_state(world);
         return Err(MigrationControlError::InvalidArgument);
     }
     world.migration = MigrationPhase::Target(next);
@@ -6120,8 +6197,7 @@ fn migration_commit(session: u64) -> Result<(), MigrationControlError> {
                 .transition(SourcePhase::InDoubt)
                 .map_err(|_| MigrationControlError::InvalidState)?;
             world.migration = MigrationPhase::Source(next);
-            world.migration_buffer.clear();
-            world.migration_pins.clear();
+            clear_migration_payload(world);
             world.paused = true;
             world.control.fetch_or(WORLD_PAUSED | WORLD_MIGRATING, Ordering::Release);
             world.record.state = strat9_abi::vmm::state::PAUSED;
@@ -6137,16 +6213,15 @@ fn migration_commit(session: u64) -> Result<(), MigrationControlError> {
                 .restore_failed()
                 .map_err(|_| MigrationControlError::InvalidState)?;
             world.migration = MigrationPhase::Target(aborted);
-            world.migration_buffer.clear();
-            world.migration_pins.clear();
+            clear_migration_payload(world);
+            restore_paused_state(world);
             return Err(MigrationControlError::Restore);
         }
         let committed = TargetPhase::Validated
             .transition(TargetPhase::Committed)
             .map_err(|_| MigrationControlError::InvalidState)?;
         world.migration = MigrationPhase::Target(committed);
-        world.migration_buffer.clear();
-        world.migration_pins.clear();
+        clear_migration_payload(world);
         wakes = vcpu_run_waiters(world);
     }
     wake_waiters(wakes);
@@ -6164,8 +6239,7 @@ fn migration_activate(session: u64) -> Result<(), MigrationControlError> {
         _ => return Err(MigrationControlError::InvalidState),
     };
     world.migration = MigrationPhase::Target(next);
-    world.migration_buffer.clear();
-    world.migration_pins.clear();
+    clear_migration_payload(world);
     world.control.fetch_and(!WORLD_MIGRATING, Ordering::Release);
     let wakes = vcpu_run_waiters(world);
     drop(worlds);
@@ -6188,8 +6262,7 @@ fn migration_abort(session: u64) -> Result<(), MigrationControlError> {
                 SourcePhase::Idle => wakes = source_finish_abort(world),
                 next => {
                     world.migration = MigrationPhase::Source(next);
-                    world.migration_buffer.clear();
-                    world.migration_pins.clear();
+                    clear_migration_payload(world);
                     wakes = vcpu_run_waiters(world);
                 }
             },
@@ -6198,8 +6271,7 @@ fn migration_abort(session: u64) -> Result<(), MigrationControlError> {
                     .abort()
                     .map_err(|_| MigrationControlError::InvalidState)?;
                 world.migration = MigrationPhase::Target(aborted);
-                world.migration_buffer.clear();
-                world.migration_pins.clear();
+                clear_migration_payload(world);
                 restore_paused_state(world);
                 wakes = vcpu_run_waiters(world);
             }
@@ -6211,12 +6283,88 @@ fn migration_abort(session: u64) -> Result<(), MigrationControlError> {
 }
 
 fn migration_release(session: u64) -> Result<(), MigrationControlError> {
-    let mut worlds = WORLDS.lock();
-    let _ = find_migration_world(&mut worlds, session).ok_or(MigrationControlError::Unknown)?;
-    Err(MigrationControlError::InvalidState)
+    let wakes;
+    {
+        let mut worlds = WORLDS.lock();
+        let world = find_migration_world(&mut worlds, session)
+            .ok_or(MigrationControlError::Unknown)?;
+        match world.migration {
+            MigrationPhase::Source(phase) if phase == SourcePhase::InDoubt => {
+                let released = phase
+                    .release()
+                    .map_err(|_| MigrationControlError::InvalidState)?;
+                world.migration = MigrationPhase::Source(released);
+                clear_migration_payload(world);
+                world.control.fetch_and(!WORLD_MIGRATING, Ordering::Release);
+                wakes = vcpu_run_waiters(world);
+            }
+            MigrationPhase::Target(TargetPhase::Runnable)
+            | MigrationPhase::Target(TargetPhase::Aborted) => {
+                world.migration = MigrationPhase::None;
+                world.migration_session = 0;
+                clear_migration_payload(world);
+                restore_paused_state(world);
+                wakes = vcpu_run_waiters(world);
+            }
+            _ => return Err(MigrationControlError::InvalidState),
+        }
+    }
+    wake_waiters(wakes);
+    Ok(())
 }
 
-/// Reads the next chunk of the source migration stream.
+/// Releases a migration session whose last capability handle was closed.
+pub fn migration_handle_closed(session: u64) {
+    let wakes;
+    {
+        let mut worlds = WORLDS.lock();
+        let Some(world) = find_migration_world(&mut worlds, session) else {
+            return;
+        };
+        match world.migration {
+            MigrationPhase::Source(
+                SourcePhase::Idle
+                | SourcePhase::Tracking
+                | SourcePhase::Round
+                | SourcePhase::Frozen,
+            ) => wakes = source_finish_abort(world),
+            MigrationPhase::Source(SourcePhase::Sent) => {
+                world.migration = MigrationPhase::Source(SourcePhase::InDoubt);
+                clear_migration_payload(world);
+                world.paused = true;
+                world.control.fetch_or(WORLD_PAUSED | WORLD_MIGRATING, Ordering::Release);
+                world.record.state = strat9_abi::vmm::state::PAUSED;
+                wakes = vcpu_run_waiters(world);
+            }
+            MigrationPhase::Source(SourcePhase::InDoubt | SourcePhase::Released) => return,
+            MigrationPhase::Target(
+                TargetPhase::Reserved | TargetPhase::Receiving | TargetPhase::Validated,
+            ) => {
+                world.migration = MigrationPhase::Target(TargetPhase::Aborted);
+                clear_migration_payload(world);
+                restore_paused_state(world);
+                wakes = vcpu_run_waiters(world);
+            }
+            MigrationPhase::Target(TargetPhase::Committed) => {
+                world.migration = MigrationPhase::Target(TargetPhase::Runnable);
+                clear_migration_payload(world);
+                world.control.fetch_and(!WORLD_MIGRATING, Ordering::Release);
+                wakes = vcpu_run_waiters(world);
+            }
+            MigrationPhase::Target(TargetPhase::Runnable | TargetPhase::Aborted) => {
+                world.migration = MigrationPhase::None;
+                world.migration_session = 0;
+                clear_migration_payload(world);
+                world.control.fetch_and(!WORLD_MIGRATING, Ordering::Release);
+                wakes = vcpu_run_waiters(world);
+            }
+            MigrationPhase::None => return,
+        }
+    }
+    wake_waiters(wakes);
+}
+
+/// Reads the next chunk of the source migration stream without advancing.
 pub fn migration_read(session: u64, out: &mut [u8]) -> Result<usize, MigrationControlError> {
     migrate::validate_chunk(out.len()).map_err(|_| MigrationControlError::InvalidArgument)?;
     let mut worlds = WORLDS.lock();
@@ -6229,6 +6377,9 @@ pub fn migration_read(session: u64, out: &mut [u8]) -> Result<usize, MigrationCo
     if !matches!(phase, SourcePhase::Frozen | SourcePhase::Sent) {
         return Err(MigrationControlError::InvalidState);
     }
+    if !world.migration_prepared || world.migration_buffer.is_empty() {
+        return Err(MigrationControlError::Busy);
+    }
     let total = world.migration_buffer.len() as u64;
     let done = world.migration_transferred.min(total);
     if done >= total {
@@ -6237,15 +6388,45 @@ pub fn migration_read(session: u64, out: &mut [u8]) -> Result<usize, MigrationCo
     let count = core::cmp::min(out.len() as u64, total - done) as usize;
     let start = done as usize;
     out[..count].copy_from_slice(&world.migration_buffer[start..start + count]);
+    Ok(count)
+}
+
+/// Commits a chunk returned by [`migration_read`] after the user copy succeeds.
+pub fn migration_read_commit(session: u64, count: usize) -> Result<(), MigrationControlError> {
+    if count == 0 {
+        return Ok(());
+    }
+    let mut worlds = WORLDS.lock();
+    let world = find_migration_world(&mut worlds, session)
+        .ok_or(MigrationControlError::Unknown)?;
+    let phase = match world.migration {
+        MigrationPhase::Source(phase) => phase,
+        _ => return Err(MigrationControlError::InvalidState),
+    };
+    if !matches!(phase, SourcePhase::Frozen | SourcePhase::Sent) {
+        return Err(MigrationControlError::InvalidState);
+    }
+    if !world.migration_prepared {
+        return Err(MigrationControlError::Busy);
+    }
+    let total = world.migration_buffer.len() as u64;
+    let done = world.migration_transferred.min(total);
+    if count as u64 > total - done {
+        return Err(MigrationControlError::InvalidArgument);
+    }
     world.migration_transferred += count as u64;
-    if world.migration_transferred >= total && phase == SourcePhase::Frozen {
+    if phase == SourcePhase::Frozen
+        && count > 0
+        && total > 0
+        && world.migration_transferred >= total
+    {
         world.migration = MigrationPhase::Source(
             SourcePhase::Frozen
                 .transition(SourcePhase::Sent)
                 .map_err(|_| MigrationControlError::InvalidState)?,
         );
     }
-    Ok(count)
+    Ok(())
 }
 
 /// Appends a chunk to the target migration stream.
@@ -6278,6 +6459,7 @@ pub fn migration_write(session: u64, data: &[u8]) -> Result<(), MigrationControl
     }
     world.migration_buffer.extend_from_slice(data);
     world.migration_transferred += data.len() as u64;
+    world.migration_total_bytes = new_len as u64;
     Ok(())
 }
 
@@ -6297,7 +6479,7 @@ pub fn migration_status(session: u64) -> Result<VmmMigrationStatus, MigrationCon
         phase: phase_code(world.migration),
         flags: 0,
         session_id: session,
-        total_bytes: world.migration_buffer.len() as u64,
+        total_bytes: world.migration_total_bytes,
         transferred_bytes: world.migration_transferred,
         checksum: world.migration_checksum,
         reserved: 0,

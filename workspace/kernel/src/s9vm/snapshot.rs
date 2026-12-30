@@ -55,8 +55,8 @@ use super::mmu::Perms;
 
 /// Stream magic (8 bytes).
 pub const MAGIC: [u8; 8] = *b"S9VMSNAP";
-/// Stream format version (7 adds MSR shadows and guest FPU/XSAVE state).
-pub const VERSION: u32 = 7;
+/// Stream format version (8 omits guest HPA from IOMMU mappings).
+pub const VERSION: u32 = 8;
 /// Version of the CPU-state DTO record.
 pub const CPU_STATE_VERSION: u32 = 2;
 /// Maximum size of a serialized guest XSAVE/FPU image.
@@ -382,15 +382,15 @@ impl CpuStateSnapshot {
             return Err(SnapshotError::InvalidValue);
         }
         if self.efer & !EFER_VALID != 0
-            || (self.efer & EFER_LMA != 0 && self.efer & EFER_LME == 0)
+            || (self.efer & EFER_LMA != 0
+                && (self.efer & EFER_LME == 0 || self.cr0 & CR0_PG == 0))
             || (self.cr0 & CR0_PG != 0 && self.cr0 & CR0_PE == 0)
         {
             return Err(SnapshotError::InvalidValue);
         }
         if self.efer & EFER_LME != 0
-            && (self.cr0 & CR0_PG == 0
-                || self.efer & EFER_LMA == 0
-                || self.cr4 & CR4_PAE == 0)
+            && self.cr0 & CR0_PG != 0
+            && (self.efer & EFER_LMA == 0 || self.cr4 & CR4_PAE == 0)
         {
             return Err(SnapshotError::InvalidValue);
         }
@@ -673,7 +673,6 @@ fn encode_iommu(out: &mut Vec<u8>, iommu: &IommuSnapshot) -> Result<(), Snapshot
         push_u32(out, domain.entries.len() as u32);
         for entry in &domain.entries {
             push_u64(out, entry.gpa);
-            push_u64(out, entry.hpa);
             out.push(match entry.size {
                 LeafSize::Page4K => 0,
                 LeafSize::Page2M => 1,
@@ -746,7 +745,6 @@ fn decode_iommu(cursor: &mut Cursor<'_>) -> Result<IommuSnapshot, SnapshotError>
         let mut entries = Vec::with_capacity(entry_count);
         for _ in 0..entry_count {
             let gpa = cursor.u64()?;
-            let hpa = cursor.u64()?;
             let size = match cursor.u8()? {
                 0 => LeafSize::Page4K,
                 1 => LeafSize::Page2M,
@@ -755,7 +753,7 @@ fn decode_iommu(cursor: &mut Cursor<'_>) -> Result<IommuSnapshot, SnapshotError>
             let perms = perms_from_bits(cursor.u8()?)?;
             entries.push(IommuEntry {
                 gpa,
-                hpa,
+                hpa: 0,
                 size,
                 perms,
             });

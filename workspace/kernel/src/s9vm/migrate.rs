@@ -112,6 +112,14 @@ impl SourcePhase {
         }
     }
 
+    /// Operator-only release of an in-doubt source.
+    pub fn release(self) -> Result<Self, MigrationError> {
+        match self {
+            Self::InDoubt => Ok(Self::Released),
+            _ => Err(MigrationError::InvalidTransition),
+        }
+    }
+
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::InDoubt | Self::Released)
     }

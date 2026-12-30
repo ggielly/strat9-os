@@ -874,7 +874,7 @@ pub fn release_capability(cap: &Capability, owner_task: Option<TaskId>) {
     if remaining_caps == 0 {
         match cap.resource_type {
             #[cfg(target_arch = "x86_64")]
-            ResourceType::Vmm | ResourceType::Vcpu => {
+            ResourceType::Vmm | ResourceType::Vcpu | ResourceType::VmmMigration => {
                 crate::syscall::vmm::defer_resource_destroy(cap.resource_type, cap.resource as u64);
             }
             _ => {}

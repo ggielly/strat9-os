@@ -105,6 +105,20 @@ fn in_doubt_is_terminal_persistent_and_never_resumes() {
 }
 
 #[test]
+fn source_release_requires_explicit_in_doubt_operator_action() {
+    assert_eq!(SourcePhase::InDoubt.release(), Ok(SourcePhase::Released));
+    for phase in SOURCE_PHASES {
+        if phase != SourcePhase::InDoubt {
+            assert_eq!(
+                phase.release(),
+                Err(MigrationError::InvalidTransition),
+                "{phase:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn source_abort_rules() {
     for p in [SourcePhase::Tracking, SourcePhase::Round, SourcePhase::Frozen] {
         assert_eq!(p.abort(), Ok(SourcePhase::Idle));
