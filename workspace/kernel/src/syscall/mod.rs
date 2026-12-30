@@ -55,6 +55,7 @@ pub mod net;
 pub mod numbers;
 pub mod pci;
 pub mod poll;
+pub mod privilege;
 pub mod process;
 pub mod random;
 pub mod robust_list;

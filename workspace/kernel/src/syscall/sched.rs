@@ -130,7 +130,9 @@ pub fn sys_sched_set(policy: u64, priority: u64) -> Result<u64, SyscallError> {
     // including any negative Nice value or a higher RT priority : requires
     // an administrative capability until a dedicated scheduling capability
     // resource exists.
-    if exceeds_priority_ceiling(task.priority, new_policy) {
+    if exceeds_priority_ceiling(task.priority, new_policy)
+        && !task.has_privilege(crate::privilege::Privilege::ProcessPriority)
+    {
         crate::silo::require_silo_admin()?;
     }
 

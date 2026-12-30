@@ -373,6 +373,8 @@ pub struct Task {
     /// word (`SchedPolicy::to_raw`/`from_raw`). Atomic because the shell or
     /// another CPU can read it while the task changes it.
     pub sched_policy: AtomicU32,
+    /// Action privileges of this task (orthogonal to capabilities).
+    pub privileges: crate::sync::SpinLock<crate::privilege::PrivilegeState>,
     /// Home CPU index for this task. Set when the task is first scheduled
     /// or explicitly assigned. Used by `wake_task()` to route to the correct
     /// per-CPU runqueue without acquiring `GLOBAL_SCHED_STATE`.
@@ -539,6 +541,14 @@ impl Task {
         }
     }
 
+    /// Privilege state for a new task: inherit from the creating task when
+    /// there is one, otherwise start unconfined (early boot threads).
+    pub fn initial_privileges() -> crate::privilege::PrivilegeState {
+        crate::process::current_task_clone()
+            .map(|task| task.privilege_state())
+            .unwrap_or_else(crate::privilege::PrivilegeState::unconfined)
+    }
+
     /// Get the current scheduling policy of the task
     pub fn sched_policy(&self) -> crate::process::sched::SchedPolicy {
         crate::process::sched::SchedPolicy::from_raw(self.sched_policy.load(Ordering::Relaxed))
@@ -547,6 +557,27 @@ impl Task {
     /// Set the scheduling policy of the task
     pub fn set_sched_policy(&self, policy: crate::process::sched::SchedPolicy) {
         self.sched_policy.store(policy.to_raw(), Ordering::Relaxed);
+    }
+
+    /// Snapshot of this task's action privileges.
+    pub fn privilege_state(&self) -> crate::privilege::PrivilegeState {
+        *self.privileges.lock()
+    }
+    /// Replaces this task's action privileges.
+    pub fn set_privilege_state(&self, state: crate::privilege::PrivilegeState) {
+        *self.privileges.lock() = state;
+    }
+    /// Runs `f` on this task's privilege state under its lock.
+    pub fn with_privileges<R>(
+        &self,
+        f: impl FnOnce(&mut crate::privilege::PrivilegeState) -> R,
+    ) -> R {
+        let mut guard = self.privileges.lock();
+        f(&mut guard)
+    }
+    /// Returns `true` when the task currently holds `privilege`.
+    pub fn has_privilege(&self, privilege: crate::privilege::Privilege) -> bool {
+        self.privileges.lock().has(privilege)
     }
 
     /// Mark the start of a blocked interval (no-op if already marked).
@@ -1047,10 +1078,9 @@ impl KernelStack {
             .and_then(|v| v.checked_add(4096))
             .ok_or("Kernel stack size overflow")?;
 
-        let raw = crate::sync::with_irqs_disabled(|token| {
-            crate::memory::vmalloc::vmalloc(total, token)
-        })
-        .map_err(|_| "Failed to allocate kernel stack")?;
+        let raw =
+            crate::sync::with_irqs_disabled(|token| crate::memory::vmalloc::vmalloc(total, token))
+                .map_err(|_| "Failed to allocate kernel stack")?;
         let guard_virt = raw as u64;
 
         // Unmap the guard page at the bottom of the allocation.
@@ -1073,8 +1103,7 @@ impl KernelStack {
 
         // Arm the software underflow canary at the bottom margin.
         unsafe {
-            *((virt_base.as_u64() + Self::GUARD_OFFSET as u64) as *mut u64) =
-                Self::GUARD_VALUE;
+            *((virt_base.as_u64() + Self::GUARD_OFFSET as u64) as *mut u64) = Self::GUARD_VALUE;
         }
 
         Ok(KernelStack {
@@ -1087,9 +1116,8 @@ impl KernelStack {
     /// True when the stack-bottom canary is intact.
     pub fn guard_ok(&self) -> bool {
         // SAFETY: GUARD_OFFSET is inside the allocated stack.
-        let value = unsafe {
-            *((self.virt_base.as_u64() + Self::GUARD_OFFSET as u64) as *const u64)
-        };
+        let value =
+            unsafe { *((self.virt_base.as_u64() + Self::GUARD_OFFSET as u64) as *const u64) };
         value == Self::GUARD_VALUE
     }
 
@@ -1224,6 +1252,7 @@ impl Task {
             trampoline_arg0: AtomicU64::new(0),
             ticks: AtomicU64::new(0),
             sched_policy: AtomicU32::new(Self::default_sched_policy(priority).to_raw()),
+            privileges: crate::sync::SpinLock::new(Self::initial_privileges()),
             home_cpu: AtomicUsize::new(usize::MAX),
             last_cpu: AtomicUsize::new(usize::MAX),
             affinity_mask: AtomicU64::new(0),
@@ -1320,6 +1349,7 @@ impl Task {
             trampoline_arg0: AtomicU64::new(0),
             ticks: AtomicU64::new(0),
             sched_policy: AtomicU32::new(Self::default_sched_policy(priority).to_raw()),
+            privileges: crate::sync::SpinLock::new(Self::initial_privileges()),
             home_cpu: AtomicUsize::new(usize::MAX),
             last_cpu: AtomicUsize::new(usize::MAX),
             affinity_mask: AtomicU64::new(0),

@@ -2851,6 +2851,7 @@ fn build_ring3_task(params: Ring3TaskParams<'_>) -> Result<Arc<Task>, &'static s
         sched_policy: core::sync::atomic::AtomicU32::new(
             Task::default_sched_policy(TaskPriority::Normal).to_raw(),
         ),
+        privileges: crate::sync::SpinLock::new(Task::initial_privileges()),
         home_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
         last_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
         affinity_mask: core::sync::atomic::AtomicU64::new(0),
