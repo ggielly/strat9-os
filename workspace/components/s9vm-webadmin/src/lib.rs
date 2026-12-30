@@ -31,6 +31,7 @@
 //!
 //! | Method | Path | Result |
 //! |--------|------|--------|
+//! | `GET` | `/` | public VM management dashboard page, no authentication |
 //! | `GET` | `/api/health` | `200 {"status":"ok"}`, no authentication |
 //! | `GET` | `/api/vms` | `200 {"vms":[{"id":N,"name":"...","state":N,"vcpus":N,"pages":N},...]}` |
 //! | `POST` | `/api/vms` | create from query `?name=...` or body `{"name":"..."}`, `201 {"id":N}` |
@@ -43,7 +44,7 @@
 //! | `POST` | `/api/vms/<id>/console` | request body is console input, `200 {"written":N}` |
 //! | `GET` | `/api/vms/<id>/console/ws` | WebSocket upgrade for the interactive console |
 //!
-//! Every endpoint except `GET /api/health` requires
+//! Every endpoint except `GET /` and `GET /api/health` requires
 //! `Authorization: Bearer <token>`. The token is read from
 //! `/initfs/s9vm-webadmin.token`, or generated at boot (16 random bytes as 32
 //! hex characters) and logged. Authentication failures reuse the shared
@@ -99,6 +100,9 @@ use s9vm_control::{
 use strate_web_admin::query_param;
 
 pub mod ws;
+
+/// Public management dashboard served on `GET /`.
+pub const DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
 
 /// Maximum accepted HTTP request body size in bytes.
 pub const MAX_REQUEST_BODY: usize = 256;
@@ -923,5 +927,12 @@ mod tests {
         assert_eq!(VMM_NAME_MAX, 32);
         assert_eq!(s9vm_control::IMAGE_NAME_MAX, 32);
         assert_eq!(MAX_REQUEST_BODY, 256);
+    }
+
+    #[test]
+    fn dashboard_asset_is_embedded_and_safe() {
+        assert!(DASHBOARD_HTML.contains("<!DOCTYPE html>"));
+        assert!(DASHBOARD_HTML.contains("/api/vms"));
+        assert!(!DASHBOARD_HTML.contains("innerHTML"));
     }
 }

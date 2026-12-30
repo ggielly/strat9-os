@@ -29,10 +29,11 @@
 //! daemon (port 8081).
 //!
 //! Up to [`MAX_CONCURRENT_CLIENTS`] connections are served cooperatively
-//! without threads. REST routes and authentication are documented on the
-//! `s9vm_webadmin` crate root; `GET /api/vms/<id>/console/ws` upgrades to a
-//! WebSocket whose first data frame carries the raw access token, allows one
-//! socket per VM, and polls console output every 20 ms.
+//! without threads. `GET /` serves the public VM management dashboard page,
+//! and REST routes and authentication are documented on the `s9vm_webadmin`
+//! crate root; `GET /api/vms/<id>/console/ws` upgrades to a WebSocket whose
+//! first data frame carries the raw access token, allows one socket per VM,
+//! and polls console output every 20 ms.
 //!
 //! Transport security: this server speaks plain HTTP and WebSocket without
 //! TLS, so the access token travels in clear text: only expose it on a
