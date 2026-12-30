@@ -36,7 +36,7 @@ use alloc::{
     vec::Vec,
 };
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use spin::Mutex;
 
 /// Maximum number of devices tracked by the kernel (matches ESXi's 4096).
@@ -207,6 +207,7 @@ pub struct Device {
     resources: Mutex<DeviceResources>,
     probe_tsc: AtomicU64,
     bind_tsc: AtomicU64,
+    module_counted: AtomicBool,
 }
 
 fn now_tsc() -> u64 {
@@ -309,8 +310,19 @@ impl Device {
         self.mark_probed();
         self.transition_to(DeviceState::Bound)?;
         *self.driver.lock() = Some(driver);
+        if crate::hardware::module::inc_resource(driver) {
+            self.module_counted.store(true, Ordering::Release);
+        }
         self.bind_tsc.store(now_tsc(), Ordering::Relaxed);
         Ok(())
+    }
+
+    fn release_module_credit(&self) {
+        if self.module_counted.swap(false, Ordering::AcqRel) {
+            if let Some(name) = *self.driver.lock() {
+                crate::hardware::module::dec_resource(name);
+            }
+        }
     }
 
     pub fn start(&self) -> Result<(), DeviceError> {
@@ -328,16 +340,20 @@ impl Device {
 
     pub fn detach(&self) -> Result<(), DeviceError> {
         self.transition_to(DeviceState::Detached)?;
+        self.release_module_credit();
         *self.driver.lock() = None;
         Ok(())
     }
 
     pub fn remove(&self) -> Result<(), DeviceError> {
-        self.transition_to(DeviceState::Removed)
+        self.transition_to(DeviceState::Removed)?;
+        self.release_module_credit();
+        Ok(())
     }
 
     pub fn fail(&self) {
-        let _ = self.transition_to(DeviceState::Failed);
+        self.transition_to(DeviceState::Failed).ok();
+        self.release_module_credit();
     }
 
     pub fn resources(&self) -> DeviceResources {
@@ -486,6 +502,7 @@ impl Registry {
             resources: Mutex::new(DeviceResources::default()),
             probe_tsc: AtomicU64::new(0),
             bind_tsc: AtomicU64::new(0),
+            module_counted: AtomicBool::new(false),
         });
         slot.device = Some(dev.clone());
         Ok(dev)

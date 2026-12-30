@@ -244,6 +244,7 @@ pub fn run_class(class: DriverClass) -> usize {
     let entries = ordered(Some(class));
     let mut count = 0;
     for desc in entries {
+        crate::hardware::module::register_builtin(desc.name);
         PROBE_RUNS.fetch_add(1, Ordering::Relaxed);
         count += 1;
         match (desc.probe)() {
@@ -262,6 +263,7 @@ pub fn run_all() -> usize {
     let entries = ordered(None);
     let mut count = 0;
     for desc in entries {
+        crate::hardware::module::register_builtin(desc.name);
         PROBE_RUNS.fetch_add(1, Ordering::Relaxed);
         count += 1;
         match (desc.probe)() {

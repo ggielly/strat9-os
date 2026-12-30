@@ -30,6 +30,7 @@ pub mod device;
 pub mod driver;
 pub mod ec;
 pub mod iommu;
+pub mod module;
 pub mod nic;
 pub mod pci_client;
 pub mod storage;
