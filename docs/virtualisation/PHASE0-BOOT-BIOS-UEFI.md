@@ -289,6 +289,8 @@ cargo make test-s9vm-kvm
 
 Étendre `tools/scripts/qemu-s9vm.py` d'un marqueur par lot : `[s9vm] seabios-boot PASS`, `[s9vm] linux-bios PASS`, `[s9vm] ovmf-boot PASS`. Le script lance QEMU via KVM+VT-x imbriqué quand `S9VM_REQUIRE_NESTED=1` ou `--accel kvm`, et accepte `--accel tcg` pour un démarrage sans VMX (les selftests VT-x échouent alors, c'est attendu). Script de téléchargement des ISO avec SHA-256, sur le modèle de `fetch-seabios.py`, sans commiter d'image.
 
+Oubli corrigé côté Windows : la première version du gate refaisait sa propre recherche de QEMU et ne déclenchait donc pas l'installation automatique utilisée par `cargo make run-gui-smp-release` (`tools/scripts/run-gui-qemu.py` : `ensure_qemu` télécharge et installe QEMU sous Windows dans le cache du projet, `find_qemu` cherche aussi `PATH` et `Program Files`, `find_firmware` localise OVMF dans le partage QEMU). Le gate importe désormais ce module pour la détection, l'installation et la recherche OVMF : mêmes variables (`QEMU`, `OVMF_CODE`, `OVMF_VARS` ou `OVMF_VARS_TEMPLATE`), même cache, `STRAT9_QEMU_AUTO_DOWNLOAD=1` pour installer sans invite. Sous Windows sans QEMU, le gate propose donc l'installation comme `run-gui-smp-release` ; avec un QEMU déjà installé, il le trouve sans rien télécharger.
+
 **Phase 0 terminée quand**, depuis l'API web et sans modifier l'invité : FreeDOS démarre en BIOS et reste 10 minutes au repos ; Alpine s'installe en BIOS et en UEFI, redémarre et s'éteint proprement ; un BSD atteint son installateur ; une VM au repos consomme moins de 2 % d'un cœur ; sur machine Intel et machine AMD.
 
 ## 9. Questions au mainteneur
