@@ -59,18 +59,12 @@ const PS2_SELFTEST_OK: u8 = 0xAA;
 /// Keyboard ID bytes for `0xF2` (MF2 keyboard, translated).
 const PS2_ID: [u8; 2] = [0xAB, 0x83];
 
-/// Controller command: read configuration byte.
-const CTL_READ_CONFIG: u8 = 0x20;
 /// Controller command: write configuration byte (next data byte).
 const CTL_WRITE_CONFIG: u8 = 0x60;
 /// Controller command: write output port (next data byte goes there).
 const CTL_WRITE_OUTPUT_PORT: u8 = 0xD1;
 /// Controller command: write auxiliary device (next data byte).
 const CTL_WRITE_AUX: u8 = 0xD4;
-/// Controller command: controller self-test.
-const CTL_SELFTEST: u8 = 0xAA;
-/// Controller command: keyboard interface test.
-const CTL_KBD_TEST: u8 = 0xAB;
 /// Keyboard command: read ID.
 const KBD_READ_ID: u8 = 0xF2;
 /// Keyboard command: reset and self-test.
@@ -99,8 +93,24 @@ pub const fn handles_port(port: u16) -> bool {
 
 use alloc::vec::Vec;
 
+// The PS/2 AUX mouse shares the 8042 controller. Declared as a child module
+// (and re-exported by `super::mouse`) so standalone keyboard harnesses still
+// compile without extra module declarations.
+#[path = "mouse.rs"]
+pub mod mouse;
+use mouse::Ps2Mouse;
+
+/// Status bit 5: the byte at the head of the output queue is from the AUX
+/// (mouse) port.
+const STATUS_AUX: u8 = 0x20;
+
 /// Minimal 8042 state with a small controller-to-host output queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The PS/2 AUX mouse is delegated to [`Ps2Mouse`]: controller commands
+/// (`0x20`/`0x60` config, `0xA7`/`0xA8`/`0xD5` AUX enable, `0xAA`/`0xAB`
+/// self-tests, `0xD4` route-to-AUX) and AUX data bytes are forwarded while the
+/// keyboard path keeps its existing behaviour.
+#[derive(Debug)]
 pub struct KeyboardController {
     /// Bytes waiting for the host on the data port (controller replies).
     output: [u8; OUTPUT_CAPACITY],
@@ -127,11 +137,13 @@ pub struct KeyboardController {
     /// Next data-port write is a controller parameter (config/aux), not a
     /// keyboard command, so it must not produce a keyboard ACK.
     controller_data: bool,
+    /// PS/2 AUX mouse sharing the 8042 controller (IRQ12 source).
+    pub mouse: Ps2Mouse,
 }
 
 impl KeyboardController {
     /// Creates an idle controller.
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             output: [0; OUTPUT_CAPACITY],
             output_len: 0,
@@ -143,10 +155,14 @@ impl KeyboardController {
             scancode_reads: 0,
             output_port_write: false,
             controller_data: false,
+            mouse: Ps2Mouse::new(),
         }
     }
 
     /// Serialises the controller queues, counters and state flags.
+    ///
+    /// shortcut: the PS/2 mouse state is not serialized (it restarts empty on
+    /// restore); add a new S9DEVS4 field when mouse migration is required.
     pub fn snapshot_state(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64);
         out.extend_from_slice(&self.output);
@@ -230,6 +246,8 @@ impl KeyboardController {
                     self.reply_reads = self.reply_reads.saturating_add(1);
                     self.pop_front();
                     Some(value)
+                } else if let Some(value) = self.mouse.read_data() {
+                    Some(value)
                 } else if self.input_len != 0 {
                     self.scancode_reads = self.scancode_reads.saturating_add(1);
                     // The host reuses the same output buffer for scancodes: a
@@ -276,12 +294,40 @@ impl KeyboardController {
     }
 
     /// Current status byte.
+    ///
+    /// The AUX bit (bit 5) is set when the next byte the guest will read comes
+    /// from the mouse queue, matching the single 8042 output path.
     pub fn status(&self) -> u8 {
         let mut status = IDLE_STATUS;
-        if self.output_len != 0 || self.input_len != 0 {
+        let keyboard_pending = self.output_len != 0 || self.input_len != 0;
+        let mouse_pending = self.mouse.has_data();
+        if keyboard_pending || mouse_pending {
             status |= STATUS_OUTPUT_FULL;
         }
+        if self.output_len == 0 && mouse_pending && self.mouse.status() & mouse::STATUS_AUX != 0 {
+            status |= STATUS_AUX;
+        }
         status
+    }
+
+    /// Shares the PS/2 AUX mouse state with the caller.
+    pub const fn mouse(&self) -> &Ps2Mouse {
+        &self.mouse
+    }
+
+    /// Mutable access to the PS/2 AUX mouse.
+    pub fn mouse_mut(&mut self) -> &mut Ps2Mouse {
+        &mut self.mouse
+    }
+
+    /// Queues one PS/2 mouse packet (button bits: 0 left, 1 right, 2 middle).
+    pub fn push_mouse_state(&mut self, dx: i8, dy: i8, buttons: u8) -> bool {
+        self.mouse.push_state(dx, dy, buttons)
+    }
+
+    /// True while mouse data is queued; the runner should raise IRQ12.
+    pub fn mouse_irq_pending(&self) -> bool {
+        self.mouse.irq_pending()
     }
 
     /// Handles a data-port write (keyboard command or parameter).
@@ -295,6 +341,7 @@ impl KeyboardController {
         if self.controller_data {
             // Configuration byte or auxiliary-device byte: no keyboard ACK.
             self.controller_data = false;
+            self.mouse.write_data(value);
             return;
         }
         self.push(PS2_ACK);
@@ -309,16 +356,16 @@ impl KeyboardController {
     }
 
     /// Handles a status-port write (controller command).
+    ///
+    /// The PS/2 mouse shares the controller command set: config, AUX enable,
+    /// self-tests and `0xD4` are handled by [`Ps2Mouse`] so both devices see
+    /// one config bit and one AUX route. Keyboard-only state (`0xD1` output
+    /// port, data-byte consumption) stays here.
     fn write_command(&mut self, value: u8) {
         self.last_command = value;
         self.output_port_write = value == CTL_WRITE_OUTPUT_PORT;
         self.controller_data = matches!(value, CTL_WRITE_CONFIG | CTL_WRITE_AUX);
-        match value {
-            CTL_SELFTEST => self.push(0x55),
-            CTL_KBD_TEST => self.push(0x00),
-            CTL_READ_CONFIG => self.push(IDLE_STATUS),
-            _ => {}
-        }
+        self.mouse.write_command(value);
     }
 
     /// Appends one byte to the output queue when there is room.

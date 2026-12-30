@@ -34,7 +34,7 @@
 //! the right one (512-byte sectors), so the storage layer can be swapped
 //! without touching the transport or the request parser.
 
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 
 use super::virtio::{
     apply_status, DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState, SplitQueue,
@@ -173,13 +173,23 @@ impl VirtioBlk {
 
     /// Shared constructor for both access modes.
     fn with_mode(capacity: usize, read_only: bool) -> Self {
+        Self::try_with_mode(capacity, read_only).expect("virtio-blk disk allocation failed")
+    }
+
+    /// Fallible constructor: returns `None` when the backing disk cannot be
+    /// allocated, leaving the caller free to report an out-of-memory error.
+    fn try_with_mode(capacity: usize, read_only: bool) -> Option<Self> {
         let sectors = capacity.div_ceil(SECTOR_SIZE);
+        let len = sectors.checked_mul(SECTOR_SIZE)?;
+        let mut disk = Vec::new();
+        disk.try_reserve_exact(len).ok()?;
+        disk.resize(len, 0);
         let mut device_features =
             (u64::from(feature_hi::VERSION_1) << 32) | u64::from(feature_lo::FLUSH);
         if read_only {
             device_features |= u64::from(feature_lo::RO);
         }
-        Self {
+        Some(Self {
             status: 0,
             features: DeviceFeatures::new(device_features),
             feature_select: 0,
@@ -188,11 +198,11 @@ impl VirtioBlk {
             config_generation: 0,
             queue: QueueState::default(),
             queue_view: None,
-            disk: vec![0u8; sectors * SECTOR_SIZE],
+            disk,
             read_only,
             completed: 0,
             last_status: request_status::OK,
-        }
+        })
     }
 
     /// True if the device rejects write requests.
@@ -236,6 +246,38 @@ impl VirtioBlk {
         if bytes.len() < len {
             self.disk[bytes.len()..].fill(0);
         }
+    }
+
+    /// Resizes the backing disk to `capacity` bytes (rounded up to a sector),
+    /// zero-filling it and resetting the device transport state while
+    /// preserving the access mode. Returns `false` (old disk untouched) when
+    /// allocation fails.
+    pub fn resize_disk(&mut self, capacity: usize) -> bool {
+        let read_only = self.read_only;
+        match Self::try_with_mode(capacity, read_only) {
+            Some(device) => {
+                *self = device;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Writes `data` at byte `offset` of the backing disk.
+    ///
+    /// Returns `false` when the span does not fit entirely inside the disk.
+    pub fn write_disk_range(&mut self, offset: u64, data: &[u8]) -> bool {
+        let Ok(start) = usize::try_from(offset) else {
+            return false;
+        };
+        let Some(end) = start.checked_add(data.len()) else {
+            return false;
+        };
+        if end > self.disk.len() {
+            return false;
+        }
+        self.disk[start..end].copy_from_slice(data);
+        true
     }
 
     /// Writes `data` at `sector`, zero-padding the last partial sector.

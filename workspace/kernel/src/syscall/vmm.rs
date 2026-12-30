@@ -54,9 +54,10 @@ use crate::{
 use alloc::{vec, vec::Vec};
 use strat9_abi::vmm::{
     iommu_flags, iommu_passthrough_flags, state, vcpu_flags, VmmApicvInfo, VmmCpuidPolicy,
-    VmmImageInfo, VmmInfo, VmmIommuMap, VmmIommuPassthrough, VmmRegs,
-    VmmVcpuInfo, VmmWorldEntry, VmmWorldStats, VMM_ABI_VERSION, VMM_CMDLINE_MAX,
-    VMM_DISK_MAX_BYTES, VMM_DISK_SECTOR_SIZE, VMM_IOMMU_MAX_MAP_BYTES, VMM_LIST_MAX,
+    VmmDisplayInfo, VmmDisplayInputEvent, VmmDisplayReadRequest, VmmImageInfo, VmmInfo,
+    VmmIommuMap, VmmIommuPassthrough, VmmRegs, VmmVcpuInfo, VmmWorldEntry, VmmWorldStats,
+    VMM_ABI_VERSION, VMM_CMDLINE_MAX, VMM_DISK_MAX_BYTES, VMM_DISK_SECTOR_SIZE,
+    VMM_DISPLAY_ABI_VERSION, VMM_DISPLAY_MAX_READ, VMM_IOMMU_MAX_MAP_BYTES, VMM_LIST_MAX,
     VMM_MODULE_MAX_BYTES, VMM_NAME_MAX, VMM_VCPU_LIST_MAX,
 };
 
@@ -855,6 +856,90 @@ pub fn sys_vmm_boot_info(vmm_handle: u64, gpa: u64) -> Result<u64, SyscallError>
     Ok(0)
 }
 
+/// Maps display-layer errors to syscall errors.
+///
+/// A sequence mismatch is reported as `EAGAIN` (retryable after refreshing
+/// `INFO`) rather than `EBUSY`.
+fn map_display_error(error: VmError) -> SyscallError {
+    match error {
+        VmError::Unknown => SyscallError::NotFound,
+        VmError::Busy => SyscallError::Again,
+        other => map_vm_error(other),
+    }
+}
+
+/// Maximum display input events accepted by one `SYS_VMM_DISPLAY_INPUT` call.
+const MAX_DISPLAY_INPUT_EVENTS: u64 = 64;
+
+/// SYS_VMM_DISPLAY_INFO (605): synchronizes and returns the display snapshot.
+pub fn sys_vmm_display_info(vmm_handle: u64, out_ptr: u64) -> Result<u64, SyscallError> {
+    let world = vmm_world(vmm_handle, VMM_OWNER)?;
+    let mut info = VmmDisplayInfo::default();
+    vm::display_info(world, &mut info).map_err(map_display_error)?;
+    let out = UserSliceWrite::new(out_ptr, core::mem::size_of::<VmmDisplayInfo>())?;
+    write_struct_to(&out, 0, &info)?;
+    Ok(0)
+}
+
+/// SYS_VMM_DISPLAY_READ (606): reads a bounded rectangle of the display.
+pub fn sys_vmm_display_read(
+    vmm_handle: u64,
+    req_ptr: u64,
+    out_ptr: u64,
+    out_len: u64,
+) -> Result<u64, SyscallError> {
+    let world = vmm_world(vmm_handle, VMM_OWNER)?;
+    if out_ptr == 0 || out_len == 0 || out_len > VMM_DISPLAY_MAX_READ as u64 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let request: VmmDisplayReadRequest = read_struct(req_ptr)?;
+    let mut bytes = alloc::vec![0u8; out_len as usize];
+    let count = vm::display_read(world, &request, &mut bytes).map_err(map_display_error)?;
+    if count > 0 {
+        let out = UserSliceWrite::new(out_ptr, count)?;
+        if out.copy_from(&bytes[..count]) != count {
+            return Err(SyscallError::Fault);
+        }
+    }
+    Ok(count as u64)
+}
+
+/// SYS_VMM_DISPLAY_INPUT (607): queues display input events for a world.
+pub fn sys_vmm_display_input(
+    vmm_handle: u64,
+    abi_version: u64,
+    events_ptr: u64,
+    count: u64,
+) -> Result<u64, SyscallError> {
+    let world = vmm_world(vmm_handle, VMM_OWNER)?;
+    if abi_version != VMM_DISPLAY_ABI_VERSION as u64 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if events_ptr == 0 || count == 0 || count > MAX_DISPLAY_INPUT_EVENTS {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let event_size = core::mem::size_of::<VmmDisplayInputEvent>();
+    let total = (count as usize)
+        .checked_mul(event_size)
+        .ok_or(SyscallError::InvalidArgument)?;
+    let mut raw = alloc::vec![0u8; total];
+    let input = UserSliceRead::new(events_ptr, total)?;
+    if input.copy_to(&mut raw) != total {
+        return Err(SyscallError::Fault);
+    }
+    let mut events = Vec::with_capacity(count as usize);
+    for chunk in raw.chunks_exact(event_size) {
+        // SAFETY: `chunk` is `event_size` bytes; `VmmDisplayInputEvent` is a
+        // `repr(C)` Copy plain-old-data type and `read_unaligned` accepts any
+        // alignment.
+        events.push(unsafe {
+            core::ptr::read_unaligned(chunk.as_ptr() as *const VmmDisplayInputEvent)
+        });
+    }
+    let stored = vm::display_input(world, &events).map_err(map_display_error)?;
+    Ok(stored as u64)
+}
+
 /// Resolves the scope of a `SYS_VMM_LIST` call.
 ///
 /// Returns `None` for a silo-administrator global listing (`handle == 0`),
@@ -1148,11 +1233,79 @@ pub fn sys_vmm_load_disk(
     Ok(0)
 }
 
+/// SYS_VMM_DISK_BEGIN (608): resets a world disk to `total_bytes` (zeroed).
+///
+/// `arg1` = VMM capability handle (write permission required),
+/// `arg2` = total capacity in bytes: non-zero, a multiple of
+/// [`VMM_DISK_SECTOR_SIZE`], at most
+/// [`strat9_abi::vmm::VMM_DISK_MAX_CHUNKED_BYTES`].
+///
+/// The world must be stopped (`EBUSY` otherwise). The device is replaced only
+/// after the fallible allocation succeeds, so a failure preserves the old
+/// disk. Returns 0.
+pub fn sys_vmm_disk_begin(vmm_handle: u64, total_bytes: u64) -> Result<u64, SyscallError> {
+    let required = CapPermissions {
+        write: true,
+        ..CapPermissions::none()
+    };
+    let world = vmm_world(vmm_handle, required)?;
+    vm::begin_disk(world, total_bytes).map_err(map_disk_error)?;
+    Ok(0)
+}
+
+/// SYS_VMM_DISK_WRITE (609): writes one bounded chunk into the world disk.
+///
+/// `arg1` = VMM capability handle (write permission required),
+/// `arg2` = byte offset (sector-aligned),
+/// `arg3` = user pointer to the bytes,
+/// `arg4` = length in bytes: non-zero, at most [`VMM_DISK_MAX_BYTES`], and the
+/// span must fit inside the current disk capacity.
+///
+/// The world must be stopped (`EBUSY` otherwise). Returns the number of bytes
+/// written (`arg4`).
+pub fn sys_vmm_disk_write(
+    vmm_handle: u64,
+    offset: u64,
+    buf_ptr: u64,
+    len: u64,
+) -> Result<u64, SyscallError> {
+    let required = CapPermissions {
+        write: true,
+        ..CapPermissions::none()
+    };
+    let world = vmm_world(vmm_handle, required)?;
+    if buf_ptr == 0
+        || len == 0
+        || len > VMM_DISK_MAX_BYTES
+        || offset % VMM_DISK_SECTOR_SIZE != 0
+        || offset.checked_add(len).is_none()
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let len = len as usize;
+    // Bounded by VMM_DISK_MAX_BYTES (16 MiB) by the checks above.
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(len)
+        .map_err(|_| SyscallError::OutOfMemory)?;
+    buffer.resize(len, 0);
+    let slice = UserSliceRead::new(buf_ptr, len)?;
+    if slice.copy_to(buffer.as_mut_slice()) != len {
+        return Err(SyscallError::Fault);
+    }
+    vm::write_disk_range(world, offset, &buffer).map_err(map_disk_error)?;
+    Ok(len as u64)
+}
+
 /// Maps a [`vm::DiskError`] to the syscall ABI.
 fn map_disk_error(error: vm::DiskError) -> SyscallError {
     match error {
         vm::DiskError::Unknown => SyscallError::BadHandle,
-        vm::DiskError::InvalidLength | vm::DiskError::TooLarge => SyscallError::InvalidArgument,
+        vm::DiskError::InvalidLength | vm::DiskError::TooLarge | vm::DiskError::OutOfBounds => {
+            SyscallError::InvalidArgument
+        }
+        vm::DiskError::Busy => SyscallError::Busy,
+        vm::DiskError::OutOfMemory => SyscallError::OutOfMemory,
     }
 }
 

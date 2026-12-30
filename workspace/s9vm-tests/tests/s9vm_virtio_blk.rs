@@ -588,6 +588,43 @@ fn sector_arithmetic_and_oversized_descriptors_are_checked() {
 }
 
 #[test]
+fn resize_disk_replaces_content_zeroed_and_preserves_mode() {
+    let mut device = VirtioBlk::new_read_only(64 * 1024);
+    device.disk_mut().fill(0xAA);
+    assert!(device.resize_disk(128 * 1024));
+    assert_eq!(device.sectors(), 256);
+    assert!(device.disk().iter().all(|byte| *byte == 0));
+    assert!(device.read_only());
+    assert_eq!(
+        device.read(reg::DEVICE_FEATURES) & virtio_blk::feature_lo::RO,
+        virtio_blk::feature_lo::RO
+    );
+    // Shrinking to a non-sector multiple rounds up to a whole sector.
+    assert!(device.resize_disk(1000));
+    assert_eq!(device.sectors(), 2);
+    assert_eq!(device.disk().len(), 2 * SECTOR_SIZE);
+}
+
+#[test]
+fn write_disk_range_copies_exact_span_and_rejects_out_of_bounds() {
+    let mut device = VirtioBlk::new(4 * SECTOR_SIZE);
+    assert!(device.write_disk_range(0, &[0x11; 3]));
+    assert!(device.write_disk_range(SECTOR_SIZE as u64, &[0x22; 5]));
+    assert_eq!(&device.disk()[..3], &[0x11; 3]);
+    assert!(device.disk()[3..SECTOR_SIZE].iter().all(|b| *b == 0));
+    assert_eq!(
+        &device.disk()[SECTOR_SIZE..SECTOR_SIZE + 5],
+        &[0x22; 5]
+    );
+    // Span beyond the end is refused without modifying the disk.
+    assert!(!device.write_disk_range(3 * SECTOR_SIZE as u64, &[0x33; SECTOR_SIZE + 1]));
+    assert!(device.disk()[3 * SECTOR_SIZE..].iter().all(|b| *b == 0));
+    // Offset overflow is refused.
+    assert!(!device.write_disk_range(u64::MAX, &[0x44; 1]));
+    assert!(device.write_disk_range(4 * SECTOR_SIZE as u64, &[]));
+}
+
+#[test]
 fn toggling_block_read_only_updates_the_offered_feature() {
     let mut memory = Memory::new();
     let mut device = VirtioBlk::new_read_only(1024);

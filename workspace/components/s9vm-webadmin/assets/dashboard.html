@@ -137,6 +137,20 @@ td.empty{text-align:center;color:var(--muted);padding:22px}
 .console-form input{flex:1;height:32px;padding:0 10px;border:1px solid #aeb3bb;border-radius:3px;background:#fff}
 .console-form label{font-size:13px;color:var(--muted)}
 
+/* graphical console */
+.console-subtabs{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}
+.console-subtab{height:28px;padding:0 12px;border:1px solid #aeb3bb;border-radius:3px;background:#fff;color:#4a5261;font-size:12.5px}
+.console-subtab:hover{border-color:var(--accent);color:var(--accent)}
+.console-subtab.active{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+.display-toolbar{margin-bottom:8px}
+.display-status{font-size:12.5px;color:var(--muted);white-space:nowrap}
+.display-resolution{font-size:12.5px;color:var(--muted);white-space:nowrap}
+.display-wrap{position:relative;height:55vh;min-height:280px;background:#0a0c10;border:1px solid #000;border-radius:3px;overflow:hidden;display:flex;align-items:center;justify-content:center}
+.display-wrap:fullscreen{width:100vw;height:100vh;border:0;border-radius:0}
+#display-canvas{display:block;width:100%;height:100%;outline:none;cursor:crosshair;background:#0a0c10}
+.display-overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(10,12,16,.78);color:#d6dae3;font-size:13px;text-align:center;padding:16px;pointer-events:none}
+.display-note{margin-top:8px;font-size:12px;color:var(--muted)}
+
 /* menus */
 .menu{position:fixed;z-index:1000;min-width:220px;max-width:calc(100vw - 8px);background:#fff;border:1px solid var(--line);border-radius:4px;padding:4px;box-shadow:0 8px 24px rgba(0,0,0,.22);display:flex;flex-direction:column;gap:1px}
 .menu-item{display:flex;align-items:center;gap:8px;width:100%;text-align:left;border:0;background:none;padding:6px 10px;border-radius:3px;white-space:nowrap;color:var(--text);font-size:13px}
@@ -432,17 +446,36 @@ main{padding:16px}
 </div>
 
 <div id="vm-panel-console" hidden>
-<div class="toolbar console-toolbar">
-<button type="button" class="btn" aria-disabled="true" title="Not implemented in s9vm-webadmin">Send Ctrl+Alt+Del</button>
-<button type="button" class="btn" aria-disabled="true" title="Not implemented in s9vm-webadmin">Reset</button>
-<button type="button" class="btn" aria-disabled="true" title="Not implemented in s9vm-webadmin">Full Screen</button>
+<div class="console-subtabs" role="tablist" aria-label="Console type">
+<button type="button" id="console-sub-graphical" class="console-subtab active" role="tab" aria-selected="true" aria-controls="console-graphical-panel">Graphical console</button>
+<button type="button" id="console-sub-serial" class="console-subtab" role="tab" aria-selected="false" aria-controls="console-serial-panel">Serial console</button>
 </div>
+
+<div id="console-graphical-panel">
+<div class="toolbar display-toolbar">
+<button type="button" id="display-fit" class="btn btn-sm">Fit</button>
+<button type="button" id="display-fullscreen" class="btn btn-sm">Fullscreen</button>
+<button type="button" id="display-ctrl-alt-del" class="btn btn-sm">Send Ctrl+Alt+Del</button>
+<button type="button" id="display-reconnect" class="btn btn-sm">Reconnect</button>
+<span class="spacer"></span>
+<span id="display-status" class="display-status">disconnected</span>
+<span id="display-resolution" class="display-resolution">-</span>
+</div>
+<div id="display-wrap" class="display-wrap">
+<canvas id="display-canvas" tabindex="0" aria-label="Virtual machine graphical display"></canvas>
+<div id="display-overlay" class="display-overlay" hidden>VM not running / no display</div>
+</div>
+<p class="display-note muted">v1 targets x86 16/32-bit BIOS guests (text mode then VBE pixels). Windows, UEFI/OVMF and virtio-input are out of scope for v1; absolute pointers arrive with the Linux guest in phase 4. Click the canvas for keyboard and relative mouse capture; press Escape to release the mouse.</p>
+</div>
+
+<div id="console-serial-panel" hidden>
 <pre id="console-out" class="console-out" aria-live="polite"></pre>
 <form id="console-form" class="console-form">
 <label for="console-in">Input</label>
 <input id="console-in" class="mono" autocomplete="off" autocapitalize="off" spellcheck="false">
 <button type="submit" class="btn primary">Send</button>
 </form>
+</div>
 </div>
 </section>
 </main>
@@ -486,6 +519,13 @@ let selectedIds = new Set(), filterText = '', healthOk = false;
 let currentRoute = {name: 'host'};
 let toastTimer, deletedVmId = null;
 let consoleTimer = null, consoleError = false;
+let consoleView = 'graphical';
+let displayWs = null, displayVmId = null, displayMode = 'off', displayInfo = null;
+let displayReconnectTimer = null, displayBackoff = 500, displayIntentional = false;
+let displayPendingBin = null, displayTextBuf = null, displayTextCols = 0, displayTextRows = 0;
+let displayTextCanvas = null, displayPixelCanvas = null;
+let displayPixelChunks = new Map();
+let displayCursorCol = 0, displayCursorRow = 0, displayCursorVisible = false, displayCursorOn = true;
 
 function el(tag, text, attrs) {
   const e = document.createElement(tag);
@@ -748,15 +788,19 @@ const loginError = err => {
   return err && err.message ? err.message : String(err);
 };
 function signOut(message) {
-  closeMenu(false);
-  stopConsolePolling();
-  consoleError = false;
+closeMenu(false);
+stopConsolePolling();
+disconnectDisplay();
+consoleError = false;
   selectedVMId = null;
   selectedIds.clear();
   token = '';
   sessionStorage.removeItem(TOKEN_KEY);
-  $('console-out').textContent = '';
-  $('host-console-state').textContent = 'No virtual machine selected';
+$('console-out').textContent = '';
+$('display-status').textContent = 'disconnected';
+$('display-resolution').textContent = '-';
+$('display-overlay').hidden = false;
+$('host-console-state').textContent = 'No virtual machine selected';
   $('app').hidden = true;
   $('login').hidden = false;
   $('login-error').textContent = message || '';
@@ -1017,6 +1061,7 @@ function setSelectedVM(id) {
     selectedVMId = id;
     $('console-out').textContent = '';
     stopConsolePolling();
+    disconnectDisplay();
     consoleError = false;
   }
   renderHostConsole();
@@ -1085,9 +1130,454 @@ $('console-form').onsubmit = e => {
   });
 };
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) stopConsolePolling();
-  else if (currentRoute.name === 'vm' && currentRoute.tab === 'console') restartConsolePolling();
+  if (document.hidden) {
+    sendDisplayRelease();
+    stopConsolePolling();
+    disconnectDisplay();
+  } else if (currentRoute.name === 'vm' && currentRoute.tab === 'console') {
+    restartConsolePolling();
+    if (consoleView === 'graphical') ensureDisplayFor(currentRoute.id);
+  }
 });
+
+/* ── graphical display console (v1: x86 BIOS text/VBE) ──────────────── */
+const CP437_HIGH = 'ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u00a0';
+const VGA_COLORS = ['#000000','#0000aa','#00aa00','#00aaaa','#aa0000','#aa00aa','#aa5500','#aaaaaa','#555555','#5555ff','#55ff55','#55ffff','#ff5555','#ff55ff','#ffff55','#ffffff'];
+const CELL_W = 8, CELL_H = 16;
+const KEY_SCANCODES = {
+Escape:0x01, Digit1:0x02, Digit2:0x03, Digit3:0x04, Digit4:0x05, Digit5:0x06,
+Digit6:0x07, Digit7:0x08, Digit8:0x09, Digit9:0x0A, Digit0:0x0B, Minus:0x0C,
+Equal:0x0D, Backspace:0x0E, Tab:0x0F,
+KeyQ:0x10, KeyW:0x11, KeyE:0x12, KeyR:0x13, KeyT:0x14, KeyY:0x15, KeyU:0x16,
+KeyI:0x17, KeyO:0x18, KeyP:0x19, BracketLeft:0x1A, BracketRight:0x1B, Enter:0x1C,
+ControlLeft:0x1D,
+KeyA:0x1E, KeyS:0x1F, KeyD:0x20, KeyF:0x21, KeyG:0x22, KeyH:0x23, KeyJ:0x24,
+KeyK:0x25, KeyL:0x26, Semicolon:0x27, Quote:0x28, Backquote:0x29,
+ShiftLeft:0x2A, Backslash:0x2B,
+KeyZ:0x2C, KeyX:0x2D, KeyC:0x2E, KeyV:0x2F, KeyB:0x30, KeyN:0x31, KeyM:0x32,
+Comma:0x33, Period:0x34, Slash:0x35, ShiftRight:0x36,
+NumpadMultiply:0x37, AltLeft:0x38, Space:0x39, CapsLock:0x3A,
+F1:0x3B, F2:0x3C, F3:0x3D, F4:0x3E, F5:0x3F, F6:0x40, F7:0x41, F8:0x42,
+F9:0x43, F10:0x44, NumLock:0x45, ScrollLock:0x46,
+Numpad7:0x47, Numpad8:0x48, Numpad9:0x49, NumpadSubtract:0x4A,
+Numpad4:0x4B, Numpad5:0x4C, Numpad6:0x4D, NumpadAdd:0x4E,
+Numpad1:0x4F, Numpad2:0x50, Numpad3:0x51, Numpad0:0x52, NumpadDecimal:0x53,
+F11:0x57, F12:0x58, ControlRight:0x1D, AltRight:0x38,
+Insert:0x52, Delete:0x53, Home:0x47, End:0x4F, PageUp:0x49, PageDown:0x51,
+ArrowUp:0x48, ArrowDown:0x50, ArrowLeft:0x4B, ArrowRight:0x4D
+};
+
+function setDisplayStatus(text) {
+  const el = $('display-status');
+  if (el) el.textContent = text;
+}
+function setDisplayResolution(text) {
+  const el = $('display-resolution');
+  if (el) el.textContent = text;
+}
+function displayWsOpen() {
+  return displayWs && displayWs.readyState === WebSocket.OPEN;
+}
+function sendDisplayJson(obj) {
+  if (!displayWsOpen()) return false;
+  try { displayWs.send(JSON.stringify(obj)); return true; } catch (e) { return false; }
+}
+function sendDisplayKey(code, down) {
+  return sendDisplayJson({type: 'key', code, down: !!down});
+}
+function sendDisplayRelease() {
+  sendDisplayJson({type: 'release'});
+}
+function graphicalConsoleActive() {
+  return !!token && !$('app').hidden && !document.hidden && currentRoute.name === 'vm' &&
+    currentRoute.tab === 'console' && consoleView === 'graphical';
+}
+function displayCapturing() {
+  if (!graphicalConsoleActive() || !displayWsOpen()) return false;
+  const c = $('display-canvas');
+  return document.activeElement === c || document.pointerLockElement === c;
+}
+function switchConsoleView(view) {
+  consoleView = view === 'serial' ? 'serial' : 'graphical';
+  const graph = consoleView === 'graphical';
+  $('console-graphical-panel').hidden = !graph;
+  $('console-serial-panel').hidden = graph;
+  $('console-sub-graphical').classList.toggle('active', graph);
+  $('console-sub-serial').classList.toggle('active', !graph);
+  $('console-sub-graphical').setAttribute('aria-selected', String(graph));
+  $('console-sub-serial').setAttribute('aria-selected', String(!graph));
+  if (graph) {
+    presentDisplay();
+    if (currentRoute.name === 'vm' && currentRoute.tab === 'console' && !document.hidden) ensureDisplayFor(currentRoute.id);
+  } else {
+    sendDisplayRelease();
+    if (displayWsOpen()) displayWs.close();
+    displayIntentional = true;
+  }
+}
+function stopDisplayReconnect() {
+  if (displayReconnectTimer) { clearTimeout(displayReconnectTimer); displayReconnectTimer = null; }
+}
+function disconnectDisplay(intentional) {
+  displayIntentional = intentional !== false;
+  stopDisplayReconnect();
+  if (displayWs) {
+    const ws = displayWs;
+    displayWs = null;
+    try { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({type: 'release'})); } catch (e) {}
+    try { ws.close(); } catch (e) {}
+  }
+  displayVmId = null;
+  displayPendingBin = null;
+  displayPixelChunks.clear();
+  displayMode = 'off';
+  displayInfo = null;
+  setDisplayStatus('disconnected');
+}
+function scheduleDisplayReconnect() {
+  if (displayIntentional || !token || $('app').hidden) return;
+  if (currentRoute.name !== 'vm' || currentRoute.tab !== 'console' || consoleView !== 'graphical') return;
+  if (document.hidden) return;
+  stopDisplayReconnect();
+  const delay = displayBackoff;
+  displayBackoff = Math.min(displayBackoff * 2, 5000);
+  setDisplayStatus('reconnecting');
+  displayReconnectTimer = setTimeout(() => {
+    displayReconnectTimer = null;
+    if (currentRoute.name === 'vm' && currentRoute.tab === 'console' && consoleView === 'graphical' && !document.hidden) {
+      connectDisplay(currentRoute.id);
+    }
+  }, delay);
+}
+function ensureDisplayFor(id) {
+  if (displayVmId === id && displayWs && (displayWs.readyState === WebSocket.OPEN || displayWs.readyState === WebSocket.CONNECTING)) return;
+  connectDisplay(id);
+}
+function connectDisplay(id) {
+  disconnectDisplay(false);
+  displayIntentional = false;
+  displayVmId = id;
+  displayBackoff = 500;
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  let ws;
+  try { ws = new WebSocket(proto + location.host + `/api/vms/${id}/display/ws`); }
+  catch (e) { setDisplayStatus('error'); scheduleDisplayReconnect(); return; }
+  displayWs = ws;
+  ws.binaryType = 'arraybuffer';
+  setDisplayStatus('connecting');
+  ws.onopen = () => {
+    if (displayWs !== ws) return;
+    try { ws.send(token); } catch (e) { try { ws.close(); } catch (_) {} return; }
+    setDisplayStatus('authenticating');
+  };
+  ws.onmessage = ev => {
+    if (displayWs !== ws) return;
+    if (typeof ev.data === 'string') handleDisplayTextMessage(ev.data);
+    else if (ev.data instanceof ArrayBuffer) handleDisplayBinary(new Uint8Array(ev.data));
+  };
+  ws.onclose = ev => {
+    if (displayWs !== ws) return;
+    displayWs = null;
+    displayPendingBin = null;
+    displayMode = 'off';
+    if (ev && ev.code === 1008 && ev.reason === 'unauthorized') {
+      setDisplayStatus('unauthorized');
+      return;
+    }
+    if (displayIntentional) { setDisplayStatus('disconnected'); return; }
+    setDisplayStatus('disconnected');
+    scheduleDisplayReconnect();
+  };
+  ws.onerror = () => {
+    if (displayWs !== ws) return;
+    setDisplayStatus('error');
+  };
+}
+function setupTextCanvas(cols, rows) {
+  displayTextCols = cols;
+  displayTextRows = rows;
+  displayTextBuf = new Uint8Array(cols * rows * 2);
+  displayTextCanvas = document.createElement('canvas');
+  displayTextCanvas.width = Math.max(1, cols * CELL_W);
+  displayTextCanvas.height = Math.max(1, rows * CELL_H);
+}
+function setupPixelCanvas(width, height) {
+  displayPixelCanvas = document.createElement('canvas');
+  displayPixelCanvas.width = Math.max(1, width);
+  displayPixelCanvas.height = Math.max(1, height);
+}
+function handleDisplayTextMessage(data) {
+  let msg;
+  try { msg = JSON.parse(data); } catch (e) { return; }
+  if (!msg || typeof msg.type !== 'string') return;
+  switch (msg.type) {
+    case 'info':
+      displayInfo = msg;
+      displayMode = msg.mode;
+      setDisplayStatus(displayMode === 'off' ? 'no display' : 'connected');
+      setDisplayResolution(`${msg.width}×${msg.height}${displayMode === 'text' ? ' text' : displayMode === 'pixels' ? ' px' : ''}`);
+      displayPixelChunks.clear();
+      displayPendingBin = null;
+      displayCursorCol = Number(msg.cursorCol) || 0;
+      displayCursorRow = Number(msg.cursorRow) || 0;
+      displayCursorVisible = !!msg.cursorVisible;
+      $('display-overlay').hidden = displayMode !== 'off';
+      if (displayMode === 'text') {
+        const cols = Number(msg.width) || 80, rows = Number(msg.height) || 25;
+        if (!displayTextBuf || cols !== displayTextCols || rows !== displayTextRows) setupTextCanvas(cols, rows);
+        renderDisplayText();
+        presentDisplay();
+      } else if (displayMode === 'pixels') {
+        const w = Number(msg.width) || 0, h = Number(msg.height) || 0;
+        if (w > 0 && h > 0 && (!displayPixelCanvas || displayPixelCanvas.width !== w || displayPixelCanvas.height !== h)) setupPixelCanvas(w, h);
+        presentDisplay();
+      }
+      break;
+    case 'text':
+      displayCursorCol = Number(msg.cursorCol) || 0;
+      displayCursorRow = Number(msg.cursorRow) || 0;
+      displayCursorVisible = !!msg.cursorVisible;
+      displayPendingBin = {kind: 'text', meta: msg};
+      break;
+    case 'pixels':
+      displayPendingBin = {kind: 'pixels', meta: msg};
+      break;
+  }
+}
+function cp437Char(code) {
+  if (code < 32 || code === 127) return ' ';
+  if (code < 127) return String.fromCharCode(code);
+  const index = code - 128;
+  return index >= 0 && index < CP437_HIGH.length ? CP437_HIGH.charAt(index) : '?';
+}
+function renderDisplayText() {
+  if (!displayTextCanvas || !displayTextBuf || displayTextCols <= 0 || displayTextRows <= 0) return;
+  const ctx = displayTextCanvas.getContext('2d');
+  if (!ctx) return;
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, displayTextCanvas.width, displayTextCanvas.height);
+  ctx.font = `${CELL_H}px monospace`;
+  ctx.textBaseline = 'top';
+  for (let row = 0; row < displayTextRows; row++) {
+    for (let col = 0; col < displayTextCols; col++) {
+      const off = (row * displayTextCols + col) * 2;
+      const code = displayTextBuf[off];
+      const attr = displayTextBuf[off + 1];
+      let fg = VGA_COLORS[attr & 0x0f];
+      let bg = VGA_COLORS[(attr >> 4) & 0x0f];
+      if (code === 0) { fg = bg; }
+      if (displayCursorVisible && displayCursorOn && col === displayCursorCol && row === displayCursorRow) {
+        const tmp = fg; fg = bg; bg = tmp;
+      }
+      ctx.fillStyle = bg;
+      ctx.fillRect(col * CELL_W, row * CELL_H, CELL_W, CELL_H);
+      if (code !== 0 && code !== 32) {
+        ctx.fillStyle = fg;
+        ctx.fillText(cp437Char(code), col * CELL_W, row * CELL_H);
+      }
+    }
+  }
+}
+function applyTextCells(meta, bytes) {
+  if (!displayTextBuf) return;
+  const w = Number(meta.w) || 0, h = Number(meta.h) || 0;
+  const x = Number(meta.x) || 0, y = Number(meta.y) || 0;
+  if (w <= 0 || h <= 0 || x + w > displayTextCols || y + h > displayTextRows) return;
+  if (bytes.length < w * h * 2) return;
+  for (let row = 0; row < h; row++) {
+    const src = row * w * 2;
+    const dst = ((y + row) * displayTextCols + x) * 2;
+    displayTextBuf.set(bytes.subarray(src, src + w * 2), dst);
+  }
+  renderDisplayText();
+  presentDisplay();
+}
+function decodePackBitsRle(bytes, maxOut) {
+  const out = [];
+  let i = 0;
+  while (i < bytes.length) {
+    const header = bytes[i++];
+    if (header <= 127) {
+      const n = header + 1;
+      if (i + n > bytes.length || out.length + n > maxOut) return null;
+      for (let k = 0; k < n; k++) out.push(bytes[i++]);
+    } else if (header > 128) {
+      const n = 257 - header;
+      if (i >= bytes.length || out.length + n > maxOut) return null;
+      const value = bytes[i++];
+      for (let k = 0; k < n; k++) out.push(value);
+    }
+  }
+  return out.length <= maxOut ? out : null;
+}
+function paintPixelRect(meta, pixels) {
+  if (!displayPixelCanvas) return;
+  const w = Number(meta.w) || 0, h = Number(meta.h) || 0;
+  const x = Number(meta.x) || 0, y = Number(meta.y) || 0;
+  if (w <= 0 || h <= 0 || x + w > displayPixelCanvas.width || y + h > displayPixelCanvas.height) return;
+  if (pixels.length < w * h * 4) return;
+  const ctx = displayPixelCanvas.getContext('2d');
+  if (!ctx) return;
+  const img = ctx.createImageData(w, h);
+  const dst = img.data;
+  for (let i = 0, j = 0; i < w * h * 4; i += 4, j += 4) {
+    const b = pixels[i], g = pixels[i + 1], r = pixels[i + 2];
+    dst[j] = r; dst[j + 1] = g; dst[j + 2] = b; dst[j + 3] = 255;
+  }
+  ctx.putImageData(img, x, y);
+  presentDisplay();
+}
+function applyPixelChunk(meta, bytes) {
+  const w = Number(meta.w) || 0, h = Number(meta.h) || 0;
+  const x = Number(meta.x) || 0, y = Number(meta.y) || 0;
+  const chunksTotal = Number(meta.chunks) || 1;
+  const chunkIndex = Number(meta.chunk) || 0;
+  if (w <= 0 || h <= 0 || chunksTotal <= 0 || chunkIndex < 0 || chunkIndex >= chunksTotal) return;
+  const expected = w * h * 4;
+  let decoded;
+  if (meta.encoding === 'rle') {
+    decoded = decodePackBitsRle(bytes, Math.max(65536, expected));
+  } else {
+    decoded = bytes;
+  }
+  if (!decoded) return;
+  const key = `${meta.seq}:${x}:${y}:${w}:${h}`;
+  let entry = displayPixelChunks.get(key);
+  if (!entry) {
+    entry = {chunksTotal, parts: new Array(chunksTotal), got: 0, expected};
+    displayPixelChunks.set(key, entry);
+    if (displayPixelChunks.size > 12) {
+      const first = displayPixelChunks.keys().next().value;
+      if (first !== undefined && first !== key) displayPixelChunks.delete(first);
+    }
+  }
+  if (entry.chunksTotal !== chunksTotal) return;
+  if (!entry.parts[chunkIndex]) { entry.parts[chunkIndex] = decoded; entry.got++; }
+  if (entry.got === chunksTotal) {
+    let total = 0;
+    for (const part of entry.parts) total += part ? part.length : 0;
+    if (total === expected) {
+      const all = new Uint8Array(total);
+      let at = 0;
+      let ok = true;
+      for (const part of entry.parts) {
+        if (!part || at + part.length > total) { ok = false; break; }
+        all.set(part, at);
+        at += part.length;
+      }
+      if (ok) paintPixelRect(meta, all);
+    }
+    displayPixelChunks.delete(key);
+  }
+}
+function handleDisplayBinary(bytes) {
+  const pending = displayPendingBin;
+  if (!pending) return;
+  displayPendingBin = null;
+  if (pending.kind === 'text') {
+    applyTextCells(pending.meta, bytes);
+  } else if (pending.kind === 'pixels') {
+    applyPixelChunk(pending.meta, bytes);
+  }
+}
+function presentDisplay() {
+  const canvas = $('display-canvas');
+  const wrap = $('display-wrap');
+  if (!canvas || !wrap || $('console-graphical-panel').hidden) return;
+  const rect = wrap.getBoundingClientRect();
+  if (rect.width < 1 || rect.height < 1) return;
+  const cw = Math.max(1, Math.floor(rect.width));
+  const ch = Math.max(1, Math.floor(rect.height));
+  if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.fillStyle = '#0a0c10';
+  ctx.fillRect(0, 0, cw, ch);
+  let src = null;
+  if (displayMode === 'text') src = displayTextCanvas;
+  else if (displayMode === 'pixels') src = displayPixelCanvas;
+  if (!src || src.width < 1 || src.height < 1) return;
+  const scale = Math.min(cw / src.width, ch / src.height);
+  const dw = src.width * scale, dh = src.height * scale;
+  const dx = (cw - dw) / 2, dy = (ch - dh) / 2;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(src, dx, dy, dw, dh);
+}
+$('display-fit').onclick = () => presentDisplay();
+$('display-fullscreen').onclick = () => {
+  const wrap = $('display-wrap');
+  if (document.fullscreenElement === wrap) {
+    if (document.exitFullscreen) document.exitFullscreen();
+  } else if (wrap.requestFullscreen) {
+    wrap.requestFullscreen().then(presentDisplay).catch(() => {});
+  }
+};
+document.addEventListener('fullscreenchange', () => presentDisplay());
+$('display-ctrl-alt-del').onclick = () => {
+  sendDisplayKey(0x1D, true);
+  sendDisplayKey(0x38, true);
+  sendDisplayKey(0x53, true);
+  sendDisplayKey(0x53, false);
+  sendDisplayKey(0x38, false);
+  sendDisplayKey(0x1D, false);
+};
+$('display-reconnect').onclick = () => {
+  if (currentRoute.name !== 'vm' || currentRoute.tab !== 'console') return;
+  displayBackoff = 500;
+  connectDisplay(currentRoute.id);
+};
+$('console-sub-graphical').onclick = () => switchConsoleView('graphical');
+$('console-sub-serial').onclick = () => switchConsoleView('serial');
+const displayCanvas = $('display-canvas');
+displayCanvas.onclick = () => {
+  displayCanvas.focus();
+  if (graphicalConsoleActive() && displayWsOpen() && document.pointerLockElement !== displayCanvas && displayCanvas.requestPointerLock) {
+    try { displayCanvas.requestPointerLock(); } catch (e) {}
+  }
+};
+displayCanvas.oncontextmenu = e => e.preventDefault();
+document.addEventListener('mousemove', e => {
+  if (document.pointerLockElement !== displayCanvas || !displayWsOpen()) return;
+  sendDisplayJson({type: 'pointer', dx: Math.round(e.movementX || 0), dy: Math.round(e.movementY || 0), buttons: e.buttons | 0});
+});
+document.addEventListener('mousedown', e => {
+  if (document.pointerLockElement !== displayCanvas || !displayWsOpen()) return;
+  e.preventDefault();
+  sendDisplayJson({type: 'pointer', dx: 0, dy: 0, buttons: e.buttons | 0});
+});
+document.addEventListener('mouseup', e => {
+  if (document.pointerLockElement !== displayCanvas || !displayWsOpen()) return;
+  e.preventDefault();
+  sendDisplayJson({type: 'pointer', dx: 0, dy: 0, buttons: e.buttons | 0});
+});
+document.addEventListener('pointerlockchange', () => {
+  if (document.pointerLockElement !== displayCanvas) sendDisplayRelease();
+});
+document.addEventListener('keydown', e => {
+  if (!displayCapturing()) return;
+  if ((e.key === 'F5' || e.key === 'F11' || e.key === 'F12') && document.pointerLockElement !== displayCanvas) return;
+  const code = KEY_SCANCODES[e.code];
+  if (code === undefined) return;
+  if (e.altKey && e.key === 'Tab') return;
+  e.preventDefault();
+  sendDisplayKey(code, true);
+});
+document.addEventListener('keyup', e => {
+  if (!displayCapturing()) return;
+  const code = KEY_SCANCODES[e.code];
+  if (code === undefined) return;
+  if ((e.key === 'F5' || e.key === 'F11' || e.key === 'F12') && document.pointerLockElement !== displayCanvas) return;
+  e.preventDefault();
+  sendDisplayKey(code, false);
+});
+addEventListener('blur', () => { sendDisplayRelease(); });
+addEventListener('resize', () => presentDisplay());
+setInterval(() => {
+  if (displayMode !== 'text' || !graphicalConsoleActive()) return;
+  displayCursorOn = !displayCursorOn;
+  renderDisplayText();
+  presentDisplay();
+}, 530);
 
 /* ── wizard ──────────────────────────────────────────────────────────── */
 let createFocus = null;
@@ -1188,18 +1678,23 @@ function applyRoute() {
       g = g.parentElement ? g.parentElement.closest('.nav-group') : null;
     }
   }
-  if (r.name === 'vm') {
-    if (selectedVMId !== r.id) setSelectedVM(r.id);
-    renderVmDetail();
-    if (r.tab === 'console') {
-      restartConsolePolling();
-      if (!document.hidden) $('console-in').focus();
-    }
-  } else if (r.name === 'vms') {
-    renderVmsTable();
+if (r.name === 'vm') {
+  if (selectedVMId !== r.id) setSelectedVM(r.id);
+  renderVmDetail();
+  if (r.tab === 'console') {
+    restartConsolePolling();
+    if (consoleView === 'graphical' && !document.hidden) ensureDisplayFor(r.id);
+    else disconnectDisplay();
   } else {
-    renderHostConsole();
+    disconnectDisplay();
   }
+} else if (r.name === 'vms') {
+  disconnectDisplay();
+    renderVmsTable();
+} else {
+  disconnectDisplay();
+  renderHostConsole();
+}
 }
 function route() {
   let r = parseRoute();

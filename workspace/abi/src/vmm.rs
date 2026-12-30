@@ -44,7 +44,14 @@
 /// calls `SYS_VMM_BOOT_PARAMS` (590), `SYS_VMM_LOAD_MODULE` (591),
 /// `SYS_VMM_SET_CMDLINE` (592), and `SYS_VMM_LOAD_DISK` (593). No existing
 /// structure changed.
-pub const VMM_ABI_VERSION: u32 = 7;
+///
+/// Version 8 is append-only over version 7: it adds the guest display console
+/// calls `SYS_VMM_DISPLAY_INFO` (605), `SYS_VMM_DISPLAY_READ` (606) and
+/// `SYS_VMM_DISPLAY_INPUT` (607) with their dedicated
+/// [`VMM_DISPLAY_ABI_VERSION`], plus the chunked disk provisioning calls
+/// `SYS_VMM_DISK_BEGIN` (608) and `SYS_VMM_DISK_WRITE` (609) for guest disks
+/// larger than [`VMM_DISK_MAX_BYTES`]. No existing structure changed.
+pub const VMM_ABI_VERSION: u32 = 8;
 
 /// Maximum number of registers exposed by [`VmmRegs`] (general-purpose registers).
 pub const VMM_REG_COUNT: usize = 16;
@@ -89,8 +96,18 @@ pub const VMM_DISK_SECTOR_SIZE: u64 = 512;
 /// this capacity, zero-filled after the image, so a guest sees a stable
 /// 128 KiB (256-sector) disk for small images.
 pub const VMM_DISK_DEFAULT_BYTES: u64 = 128 * 1024;
-/// Maximum size of one `SYS_VMM_LOAD_DISK` image (16 MiB).
+/// Maximum size of one `SYS_VMM_LOAD_DISK` image, and of one
+/// `SYS_VMM_DISK_WRITE` chunk (16 MiB, the single-`UserSlice` bound).
 pub const VMM_DISK_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum total size of a world disk provisioned through the chunked calls
+/// `SYS_VMM_DISK_BEGIN` (608) and `SYS_VMM_DISK_WRITE` (609), in bytes
+/// (512 MiB).
+///
+/// The whole disk is backed by a kernel heap vector, so this bound caps host
+/// memory a single world can pin for storage (the guest RAM quota is a
+/// separate 1 GiB budget). `SYS_VMM_DISK_BEGIN` allocates fallibly and fails
+/// with `ENOMEM` instead of exhausting the heap.
+pub const VMM_DISK_MAX_CHUNKED_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Register block shared between `SYS_VMM_SET_REGS` and `SYS_VMM_GET_REGS`.
 ///
@@ -480,6 +497,129 @@ pub reserved: u64,
 static_assertions::assert_eq_size!(VmmIommuPassthrough, [u8; 24]);
 static_assertions::const_assert_eq!(core::mem::align_of::<VmmIommuPassthrough>(), 8);
 
+// ── Guest display console (s9vm v1) ─────────────────────────────────────────
+//
+// v1 targets x86 16/32-bit BIOS guests: VGA text mode first, then VBE pixel
+// mode in a later phase. Windows/UEFI/OVMF guests are out of scope for v1.
+// The boot/firmware side (phase 0) lives on a separate branch.
+
+/// ABI version of the display structures (`VmmDisplayInfo`,
+/// `VmmDisplayReadRequest`).
+pub const VMM_DISPLAY_ABI_VERSION: u32 = 1;
+/// Display mode: no readable guest framebuffer.
+pub const VMM_DISPLAY_MODE_OFF: u32 = 0;
+/// Display mode: VGA text cell grid.
+pub const VMM_DISPLAY_MODE_TEXT: u32 = 1;
+/// Display mode: packed pixel framebuffer (reserved for a later phase).
+pub const VMM_DISPLAY_MODE_PIXELS: u32 = 2;
+/// Cell format: one `u16` little-endian per cell, low byte = character,
+/// high byte = attribute.
+pub const VMM_DISPLAY_FORMAT_TEXT_CELLS: u32 = 0;
+/// Pixel format: bytes `B, G, R, X` (X ignored).
+pub const VMM_DISPLAY_FORMAT_XRGB8888: u32 = 1;
+/// The text cursor is visible.
+pub const VMM_DISPLAY_FLAG_CURSOR: u32 = 1 << 0;
+/// The update covers the whole display; `rects` carries a single full-screen
+/// rectangle.
+pub const VMM_DISPLAY_FLAG_FULL: u32 = 1 << 1;
+/// Maximum number of dirty rectangles carried in [`VmmDisplayInfo::rects`].
+pub const VMM_DISPLAY_MAX_RECTS: usize = 16;
+/// Maximum number of bytes returned by one `SYS_VMM_DISPLAY_READ` call.
+pub const VMM_DISPLAY_MAX_READ: u32 = 64 * 1024;
+
+/// Rectangle of the display, in cells for [`VMM_DISPLAY_MODE_TEXT`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmDisplayRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Display snapshot returned by `SYS_VMM_DISPLAY_INFO` (605).
+///
+/// Size: 300 bytes, alignment 4. `rects[..rect_count]` lists the regions
+/// changed since the previous `INFO`; when `flags` carries
+/// [`VMM_DISPLAY_FLAG_FULL`] the list is one full-screen rectangle.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmDisplayInfo {
+    pub abi_version: u32,
+    /// One of the `VMM_DISPLAY_MODE_*` constants.
+    pub mode: u32,
+    /// One of the `VMM_DISPLAY_FORMAT_*` constants.
+    pub format: u32,
+    /// `VMM_DISPLAY_FLAG_*` bits.
+    pub flags: u32,
+    /// Monotonic sync sequence; changes whenever the display changes.
+    pub seq: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Row stride in bytes to pass to `SYS_VMM_DISPLAY_READ`.
+    pub stride: u32,
+    pub cursor_x: u32,
+    pub cursor_y: u32,
+    pub rect_count: u32,
+    pub rects: [VmmDisplayRect; VMM_DISPLAY_MAX_RECTS],
+}
+
+/// Request of `SYS_VMM_DISPLAY_READ` (606).
+///
+/// Size: 32 bytes, alignment 4. The rectangle is in cells (text mode) or
+/// pixels (pixel mode). `seq` must equal the latest [`VmmDisplayInfo::seq`],
+/// otherwise the call fails with `EAGAIN` so the caller refreshes `INFO`.
+/// `offset` is a byte offset into the rectangle's row-major payload; it may
+/// fall in the middle of a cell as the read is byte-addressed.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmDisplayReadRequest {
+    pub abi_version: u32,
+    pub seq: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub offset: u32,
+    pub reserved: u32,
+}
+
+/// Input event kind: key transition.
+pub const VMM_DISPLAY_INPUT_KEY: u8 = 0;
+/// Input event kind: pointer motion/buttons/wheel.
+pub const VMM_DISPLAY_INPUT_POINTER: u8 = 1;
+/// Input event kind: release all keyboard/pointer state.
+pub const VMM_DISPLAY_INPUT_RELEASE_ALL: u8 = 2;
+
+/// One input event submitted by `SYS_VMM_DISPLAY_INPUT` (607).
+///
+/// Size: 16 bytes, alignment 4.
+///
+/// - `KEY`: `flags` bit 0 = key down, `code` = PS/2 set-1 scancode.
+/// - `POINTER`: `flags` bit 0 = absolute, bit 1 = left button, bit 2 = right
+///   button, bit 3 = middle button, bit 4 = wheel; `x`/`y` are coordinates or
+///   deltas, `data` is the wheel delta.
+/// - `RELEASE_ALL`: `flags` must be 0.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmDisplayInputEvent {
+    pub kind: u8,
+    pub flags: u8,
+    pub code: u16,
+    pub x: i32,
+    pub y: i32,
+    pub data: i32,
+}
+
+static_assertions::assert_eq_size!(VmmDisplayRect, [u8; 16]);
+static_assertions::const_assert_eq!(core::mem::align_of::<VmmDisplayRect>(), 4);
+static_assertions::assert_eq_size!(VmmDisplayInfo, [u8; 300]);
+static_assertions::const_assert_eq!(core::mem::align_of::<VmmDisplayInfo>(), 4);
+static_assertions::assert_eq_size!(VmmDisplayReadRequest, [u8; 32]);
+static_assertions::const_assert_eq!(core::mem::align_of::<VmmDisplayReadRequest>(), 4);
+static_assertions::assert_eq_size!(VmmDisplayInputEvent, [u8; 16]);
+static_assertions::const_assert_eq!(core::mem::align_of::<VmmDisplayInputEvent>(), 4);
+
 /// Maximum encoded snapshot size exchanged by the snapshot syscalls.
 pub const VMM_SNAPSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Snapshot format version carried in the stream header.
@@ -548,6 +688,11 @@ mod tests {
         assert_eq!(size_of::<VmmSnapshotInfo>(), 40);
         assert_eq!(size_of::<VmmApicvInfo>(), 24);
         assert_eq!(size_of::<VmmIommuPassthrough>(), 24);
+        assert_eq!(size_of::<VmmDisplayRect>(), 16);
+        assert_eq!(size_of::<VmmDisplayInfo>(), 300);
+        assert_eq!(size_of::<VmmDisplayReadRequest>(), 32);
+        assert_eq!(size_of::<VmmDisplayInputEvent>(), 16);
+        assert_eq!(core::mem::align_of::<VmmDisplayInputEvent>(), 4);
     }
 
     #[test]
@@ -562,7 +707,14 @@ mod tests {
 
     #[test]
     fn boot_handoff_version_and_module_bound_are_stable() {
-        assert_eq!(VMM_ABI_VERSION, 7);
+        assert_eq!(VMM_ABI_VERSION, 8);
         assert_eq!(VMM_MODULE_MAX_BYTES, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn chunked_disk_bound_is_larger_and_sector_aligned() {
+        assert!(VMM_DISK_MAX_CHUNKED_BYTES > VMM_DISK_MAX_BYTES);
+        assert_eq!(VMM_DISK_MAX_CHUNKED_BYTES % VMM_DISK_SECTOR_SIZE, 0);
+        assert!(VMM_DISK_MAX_CHUNKED_BYTES >= 256 * 1024 * 1024);
     }
 }

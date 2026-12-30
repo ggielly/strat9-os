@@ -65,6 +65,11 @@ above.
   POST and redeploys the ROM from `fw_cfg` (the QEMU-compatible path), so the
   final ROM location does not depend on the pre-install copy. The installer
   only allows the overlap when the replaced BIOS bytes are zero.
+* The VGA ROM is built with `CONFIG_VGA_VBE=y`: it exposes the standard VBE
+  INT 10h interface and the Bochs DISPI register pair (`0x01CE`/`0x01CF`,
+  interface ID `0xB0C5`). The s9vm phase-2 VBE model
+  (`workspace/kernel/src/s9vm/vbe.rs`) targets that interface with a fixed
+  linear framebuffer at `0xE000_0000` and modes up to 1024×768×32.
 * The FreeDOS 1.4 floppy (`../disks/freedos-1.4-boot.img`) is presented through
   the emulated 82077AA floppy controller and DMA channel 2. CMOS `0x10 = 0x40`
   advertises one 1.44 MiB drive, and CMOS `0x3D = 0x01` selects the floppy

@@ -32,19 +32,28 @@
 //! # Contents
 //!
 //! - [`PhysMemory`]: the only side effect of the module (physical memory
-//!   access); the kernel uses the higher-half direct map, the tests a byte
-//!   vector;
+//! access); the kernel uses the higher-half direct map, the tests a byte
+//! vector;
 //! - [`MemoryView`]: guest-linear and guest-physical reads/writes, built on the
-//!   two page-table walks ([`walk_second_level`], [`walk_guest`]);
+//! two page-table walks ([`walk_second_level`], [`walk_guest`]);
 //! - [`GuestContext`]: the few vCPU facts the replay needs (general registers,
-//!   instruction pointer, `CR3`, paging state);
+//! instruction pointer, `CR3`, paging state);
 //! - [`Devices`]: the modeled devices;
 //! - [`handle_exit`]: the entry point, called once per exit, which returns
-//!   whether the exit was fully consumed.
+//! whether the exit was fully consumed.
 //!
 //! Everything here is pure apart from `PhysMemory`: page walks, instruction
 //! replay and device behaviour are all covered by host tests. The kernel
 //! supplies `PhysMemory` and `GuestContext` (see `machine.rs`).
+//!
+//! # Graphical console devices
+//!
+//! The devices wired here target v1's x86 16/32-bit BIOS guests: Bochs VBE on
+//! `0x1CE`/`0x1CF` (fixed LFB at [`vbe::LFB_BASE`]) and the PS/2 mouse behind
+//! the 8042. virtio-gpu and two virtio-input personalities (keyboard and
+//! tablet) are exposed to Linux guests in phase 4. Windows, UEFI and OVMF are
+//! out of scope for v1; phase 0 (boot/HLT and the VGA 16-bit fix) is on
+//! another branch.
 
 use alloc::vec::Vec;
 
@@ -66,6 +75,7 @@ use super::{
     system::{cr8_to_tpr, decode_cr8_access, tpr_to_cr8, Cr8Access, SystemControl},
     uart::{self, Uart},
     vga::Vga,
+    virtio,
     virtio::QueueMemory,
     virtio_balloon::VirtioBalloon,
     virtio_blk::VirtioBlk,
@@ -74,6 +84,19 @@ use super::{
     virtio_rng::VirtioRng,
     virtio_vsock::VirtioVsock,
 };
+
+// Declared under `emulate` so host test crates that include `emulate.rs` via
+// `#[path]` pick them up automatically; re-exported at `s9vm::vbe` etc.
+#[path = "vbe.rs"]
+pub mod vbe;
+#[path = "virtio_gpu.rs"]
+pub mod virtio_gpu;
+#[path = "virtio_input.rs"]
+pub mod virtio_input;
+
+use vbe::Vbe;
+use virtio_gpu::VirtioGpu;
+use virtio_input::VirtioInput;
 
 /// Page size of the second-level and guest page tables.
 pub const PAGE_SIZE: u64 = 4096;
@@ -131,6 +154,18 @@ pub const BALLOON_IRQ_VECTOR: u8 = 0x25;
 pub const VSOCK_BASE: u64 = 0xFEB0_5000;
 /// Interrupt vector used to signal the vsock device.
 pub const VSOCK_IRQ_VECTOR: u8 = 0x26;
+/// Base of the virtio-gpu transport page (virtio-mmio layout, phase 4).
+pub const GPU_BASE: u64 = 0xFEB0_6000;
+/// Interrupt vector used to signal virtio-gpu.
+pub const GPU_IRQ_VECTOR: u8 = 0x27;
+/// Base of the virtio-input keyboard transport page (virtio-mmio layout).
+pub const INPUT_KEYBOARD_BASE: u64 = 0xFEB0_7000;
+/// Interrupt vector used to signal the virtio-input keyboard.
+pub const INPUT_KEYBOARD_IRQ_VECTOR: u8 = 0x29;
+/// Base of the virtio-input tablet transport page (virtio-mmio layout).
+pub const INPUT_TABLET_BASE: u64 = 0xFEB0_8000;
+/// Interrupt vector used to signal the virtio-input tablet.
+pub const INPUT_TABLET_IRQ_VECTOR: u8 = 0x2A;
 /// I/O APIC line wired to the console.
 pub const CONSOLE_IRQ_LINE: usize = 16;
 /// I/O APIC line wired to the block device.
@@ -143,6 +178,12 @@ pub const RNG_IRQ_LINE: usize = 20;
 pub const BALLOON_IRQ_LINE: usize = 21;
 /// I/O APIC line wired to the vsock device.
 pub const VSOCK_IRQ_LINE: usize = 22;
+/// I/O APIC line wired to virtio-gpu.
+pub const GPU_IRQ_LINE: usize = 23;
+/// I/O APIC line wired to the virtio-input keyboard.
+pub const INPUT_KEYBOARD_IRQ_LINE: usize = 24;
+/// I/O APIC line wired to the virtio-input tablet.
+pub const INPUT_TABLET_IRQ_LINE: usize = 25;
 /// Interrupt vector used to signal the console.
 ///
 /// The virtio-mmio transport does not define its own interrupt: the platform
@@ -666,6 +707,12 @@ pub const PCI_RNG_SLOT: u8 = 5;
 pub const PCI_BALLOON_SLOT: u8 = 6;
 /// PCI slot of the virtio vsock function (slot 7).
 pub const PCI_VSOCK_SLOT: u8 = 7;
+/// PCI slot of the virtio-gpu function (slot 8).
+pub const PCI_GPU_SLOT: u8 = 8;
+/// PCI slot of the virtio-input keyboard function (slot 9).
+pub const PCI_INPUT_KEYBOARD_SLOT: u8 = 9;
+/// PCI slot of the virtio-input tablet function (slot 10).
+pub const PCI_INPUT_TABLET_SLOT: u8 = 10;
 
 /// Device model owned by a world: the chipset devices shared by all its
 /// vCPUs. The local APIC is per-vCPU and lives in the vCPU slot; the exit
@@ -686,6 +733,8 @@ pub struct Devices {
     pub keyboard: KeyboardController,
     /// VGA register file and status port (0x3B0..=0x3DF).
     pub vga: Vga,
+    /// Bochs VBE DISPI register file (ports 0x1CE/0x1CF) and fixed LFB.
+    pub vbe: Vbe,
     /// 8237 DMA controller register files (0x00..=0x0F, 0x81..=0x8F, 0xC0..=0xDF).
     pub dma: Dma,
     /// 82077AA floppy controller and its 1.44 MiB drive.
@@ -715,6 +764,12 @@ pub struct Devices {
     pub balloon: VirtioBalloon,
     /// Virtio vsock device (MMIO transport page).
     pub vsock: VirtioVsock,
+    /// Virtio-gpu 2D device (MMIO transport page, also exposed on PCI).
+    pub virtio_gpu: VirtioGpu,
+    /// Virtio-input keyboard personality (MMIO transport, also on PCI).
+    pub virtio_keyboard: VirtioInput,
+    /// Virtio-input tablet personality (MMIO transport, also on PCI).
+    pub virtio_tablet: VirtioInput,
     /// Deliver ISA interrupt lines to the 8259 pair only.
     ///
     /// A PC firmware (SeaBIOS, a DOS ROM) installs its `INT 08h`/`INT 0Eh`
@@ -766,6 +821,9 @@ impl Devices {
         ioapic.set_pin(RNG_IRQ_LINE, RNG_IRQ_VECTOR, false);
         ioapic.set_pin(BALLOON_IRQ_LINE, BALLOON_IRQ_VECTOR, false);
         ioapic.set_pin(VSOCK_IRQ_LINE, VSOCK_IRQ_VECTOR, false);
+        ioapic.set_pin(GPU_IRQ_LINE, GPU_IRQ_VECTOR, false);
+        ioapic.set_pin(INPUT_KEYBOARD_IRQ_LINE, INPUT_KEYBOARD_IRQ_VECTOR, false);
+        ioapic.set_pin(INPUT_TABLET_IRQ_LINE, INPUT_TABLET_IRQ_VECTOR, false);
         // Device interrupt lines are level-triggered (virtio asserts until the
         // guest acknowledges the interrupt status): model the trigger mode so
         // the remote-IRR/EOI path is exercised.
@@ -775,6 +833,21 @@ impl Devices {
         ioapic.set_pin_mode(RNG_IRQ_LINE, RNG_IRQ_VECTOR, false, true, false);
         ioapic.set_pin_mode(BALLOON_IRQ_LINE, BALLOON_IRQ_VECTOR, false, true, false);
         ioapic.set_pin_mode(VSOCK_IRQ_LINE, VSOCK_IRQ_VECTOR, false, true, false);
+        ioapic.set_pin_mode(GPU_IRQ_LINE, GPU_IRQ_VECTOR, false, true, false);
+        ioapic.set_pin_mode(
+            INPUT_KEYBOARD_IRQ_LINE,
+            INPUT_KEYBOARD_IRQ_VECTOR,
+            false,
+            true,
+            false,
+        );
+        ioapic.set_pin_mode(
+            INPUT_TABLET_IRQ_LINE,
+            INPUT_TABLET_IRQ_VECTOR,
+            false,
+            true,
+            false,
+        );
         // Legacy devices, on the global system interrupts the MADT advertises
         // (IRQ0 -> GSI2 for the 8254 cascade, IRQ4 serial, IRQ8 RTC). A guest
         // that does not reprogram the redirection table still receives them;
@@ -806,6 +879,7 @@ impl Devices {
             uart: Uart::new(),
             keyboard: KeyboardController::new(),
             vga: Vga::new(),
+            vbe: Vbe::new(),
             dma: Dma::new(),
             fdc: FloppyController::new(),
             system: SystemControl::new(),
@@ -821,13 +895,39 @@ impl Devices {
             rng: VirtioRng::new(),
             balloon: VirtioBalloon::new(),
             vsock: VirtioVsock::new(),
+            virtio_gpu: VirtioGpu::new(),
+            virtio_keyboard: VirtioInput::new_keyboard(),
+            virtio_tablet: VirtioInput::new_tablet(),
             legacy_pic: false,
             legacy_irq_grace: 0,
         }
     }
 
+    /// Registers the virtio-gpu and virtio-input PCI functions.
+    ///
+    /// Kept separate from [`Self::new`] because the host snapshot tests pin the
+    /// legacy six-function inventory of a bare `Devices::new()`; [`Machine::new`]
+    /// calls this so world machines expose the display/input PCI functions.
+    ///
+    /// [`Machine::new`]: super::machine::Machine::new
+    pub fn add_display_pci(&mut self) {
+        let _ = self.pci.add_virtio(PCI_GPU_SLOT, pci::virtio_device_type::GPU);
+        let _ = self.pci.add_virtio(
+            PCI_INPUT_KEYBOARD_SLOT,
+            pci::virtio_device_type::INPUT,
+        );
+        let _ = self.pci.add_virtio(
+            PCI_INPUT_TABLET_SLOT,
+            pci::virtio_device_type::INPUT,
+        );
+    }
+
     /// Serialises the mutable device state (block disk, RNG generator, balloon
     /// page set) into one opaque blob for snapshot/migration.
+    ///
+    /// TODO(snapshot): the VBE registers, PS/2 mouse, virtio-gpu and both
+    /// virtio-input models are not in the S9DEVS3 blob; they restart empty on
+    /// restore. A S9DEVS4 format must add them before display/input migration.
     pub fn snapshot_state(&self) -> Vec<u8> {
         let disk = self.blk.disk();
         let (rng_state, rng_completed, rng_bytes) = self.rng.snapshot_state();
@@ -1035,7 +1135,7 @@ impl Devices {
     /// is injected into `current_apic`. An invalid current index leaves the PIC
     /// request pending for the next valid vCPU instead of panicking.
     /// Level of every emulated device interrupt line.
-    fn interrupt_line_states(&self) -> [(usize, bool); 9] {
+    fn interrupt_line_states(&self) -> [(usize, bool); 13] {
         [
             (CONSOLE_IRQ_LINE, self.console.interrupt_status() != 0),
             (BLK_IRQ_LINE, self.blk.interrupt_status() != 0),
@@ -1043,9 +1143,19 @@ impl Devices {
             (RNG_IRQ_LINE, self.rng.interrupt_status() != 0),
             (BALLOON_IRQ_LINE, self.balloon.interrupt_status() != 0),
             (VSOCK_IRQ_LINE, self.vsock.interrupt_status() != 0),
+            (GPU_IRQ_LINE, self.virtio_gpu.interrupt_status() != 0),
+            (
+                INPUT_KEYBOARD_IRQ_LINE,
+                self.virtio_keyboard.interrupt_status() != 0,
+            ),
+            (
+                INPUT_TABLET_IRQ_LINE,
+                self.virtio_tablet.interrupt_status() != 0,
+            ),
             (HPET_IRQ_LINE, self.hpet.irq_asserted()),
             (isa_gsi(uart::IRQ_LINE), self.uart.irq_asserted()),
             (isa_gsi(rtc::IRQ_LINE), self.rtc.irq_asserted()),
+            (isa_gsi(12), self.keyboard.mouse_irq_pending()),
         ]
     }
 
@@ -1115,6 +1225,8 @@ pub enum PortKind {
     Keyboard,
     /// VGA register file.
     Vga,
+    /// Bochs VBE DISPI index/data ports.
+    Vbe,
     /// 8237 DMA controller pair.
     Dma,
     /// 82077 floppy controller.
@@ -1141,6 +1253,7 @@ pub const fn port_kind(port: u16) -> Option<PortKind> {
         0x60 | 0x64 => Some(PortKind::Keyboard),
         // 0x3B0..=0x3BF (mono) and 0x3C0..=0x3DF (colour) are adjacent.
         0x3B0..=0x3DF => Some(PortKind::Vga),
+        0x1CE | 0x1CF => Some(PortKind::Vbe),
         0x00..=0x0F | 0x81..=0x8F | 0xC0..=0xDF => Some(PortKind::Dma),
         0x3F0..=0x3F5 | 0x3F7 => Some(PortKind::Fdc),
         // `0xCF9` is inside the PCI window below: it must be matched first.
@@ -1745,6 +1858,20 @@ fn serve_port(
         }
         return true;
     }
+    if kind == PortKind::Vbe {
+        // Bochs DISPI is word-wide; accept byte accesses too for old probes.
+        if !matches!(access.size, 1 | 2) {
+            return false;
+        }
+        if access.write {
+            let value = (guest.gpr(access.register) & 0xFFFF) as u16;
+            devices.vbe.port_out(access.port, value);
+        } else {
+            let value = devices.vbe.port_in(access.port);
+            write_register(guest, access.register, access.size, u64::from(value));
+        }
+        return true;
+    }
     if kind == PortKind::Vga {
         // VGA registers are byte-wide.
         if access.size != 1 {
@@ -2147,6 +2274,9 @@ enum PciVirtioTarget {
     Rng,
     Balloon,
     Vsock,
+    Gpu,
+    InputKeyboard,
+    InputTablet,
 }
 
 fn pci_virtio_target(slot: u8) -> Option<PciVirtioTarget> {
@@ -2157,6 +2287,9 @@ fn pci_virtio_target(slot: u8) -> Option<PciVirtioTarget> {
         PCI_RNG_SLOT => Some(PciVirtioTarget::Rng),
         PCI_BALLOON_SLOT => Some(PciVirtioTarget::Balloon),
         PCI_VSOCK_SLOT => Some(PciVirtioTarget::Vsock),
+        PCI_GPU_SLOT => Some(PciVirtioTarget::Gpu),
+        PCI_INPUT_KEYBOARD_SLOT => Some(PciVirtioTarget::InputKeyboard),
+        PCI_INPUT_TABLET_SLOT => Some(PciVirtioTarget::InputTablet),
         _ => None,
     }
 }
@@ -2176,6 +2309,13 @@ fn pci_virtio_reg_write<M: QueueMemory + ?Sized>(
         PciVirtioTarget::Rng => devices.rng.write(offset, value, memory),
         PciVirtioTarget::Balloon => devices.balloon.write(offset, value, memory),
         PciVirtioTarget::Vsock => devices.vsock.write(offset, value, memory),
+        PciVirtioTarget::Gpu => devices.virtio_gpu.write(offset, value, memory),
+        PciVirtioTarget::InputKeyboard => {
+            devices.virtio_keyboard.write(offset, value, memory)
+        }
+        PciVirtioTarget::InputTablet => {
+            devices.virtio_tablet.write(offset, value, memory)
+        }
     }
 }
 
@@ -2187,6 +2327,9 @@ fn pci_virtio_irq_status(devices: &Devices, target: PciVirtioTarget) -> u32 {
         PciVirtioTarget::Rng => devices.rng.interrupt_status(),
         PciVirtioTarget::Balloon => devices.balloon.interrupt_status(),
         PciVirtioTarget::Vsock => devices.vsock.interrupt_status(),
+        PciVirtioTarget::Gpu => devices.virtio_gpu.interrupt_status(),
+        PciVirtioTarget::InputKeyboard => devices.virtio_keyboard.interrupt_status(),
+        PciVirtioTarget::InputTablet => devices.virtio_tablet.interrupt_status(),
     }
 }
 
@@ -2309,6 +2452,12 @@ pub enum DevicePage {
     Balloon,
     /// Virtio vsock transport page.
     Vsock,
+    /// Virtio-gpu transport page.
+    Gpu,
+    /// Virtio-input keyboard transport page.
+    InputKeyboard,
+    /// Virtio-input tablet transport page.
+    InputTablet,
     /// High-precision event timer page.
     Hpet,
 }
@@ -2332,6 +2481,12 @@ pub fn device_page(address: u64) -> Option<DevicePage> {
         Some(DevicePage::Balloon)
     } else if page == VSOCK_BASE {
         Some(DevicePage::Vsock)
+    } else if page == GPU_BASE {
+        Some(DevicePage::Gpu)
+    } else if page == INPUT_KEYBOARD_BASE {
+        Some(DevicePage::InputKeyboard)
+    } else if page == INPUT_TABLET_BASE {
+        Some(DevicePage::InputTablet)
     } else if page == hpet::BASE_GPA {
         Some(DevicePage::Hpet)
     } else {
@@ -2526,6 +2681,9 @@ fn read_mmio(devices: &Devices, apic: &LocalApic, page: DevicePage, offset: usiz
         DevicePage::Rng => devices.rng.read(offset as u32),
         DevicePage::Balloon => devices.balloon.read(offset as u32),
         DevicePage::Vsock => devices.vsock.read(offset as u32),
+        DevicePage::Gpu => devices.virtio_gpu.read(offset as u32),
+        DevicePage::InputKeyboard => devices.virtio_keyboard.read(offset as u32),
+        DevicePage::InputTablet => devices.virtio_tablet.read(offset as u32),
         // The HPET has 32/64-bit registers and is served before this path.
         DevicePage::Hpet => 0,
     }
@@ -2596,6 +2754,21 @@ fn write_mmio(
             devices.vsock.write(offset as u32, value, view);
             let asserted = devices.vsock.interrupt_status() != 0;
             set_device_line(devices, apic, VSOCK_IRQ_LINE, asserted);
+        }
+        DevicePage::Gpu => {
+            devices.virtio_gpu.write(offset as u32, value, view);
+            let asserted = devices.virtio_gpu.interrupt_status() != 0;
+            set_device_line(devices, apic, GPU_IRQ_LINE, asserted);
+        }
+        DevicePage::InputKeyboard => {
+            devices.virtio_keyboard.write(offset as u32, value, view);
+            let asserted = devices.virtio_keyboard.interrupt_status() != 0;
+            set_device_line(devices, apic, INPUT_KEYBOARD_IRQ_LINE, asserted);
+        }
+        DevicePage::InputTablet => {
+            devices.virtio_tablet.write(offset as u32, value, view);
+            let asserted = devices.virtio_tablet.interrupt_status() != 0;
+            set_device_line(devices, apic, INPUT_TABLET_IRQ_LINE, asserted);
         }
         // The HPET has 32/64-bit registers and is served before this path.
         DevicePage::Hpet => {}

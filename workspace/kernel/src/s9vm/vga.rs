@@ -53,7 +53,12 @@ const CRTC_REGS: usize = 32;
 
 /// True if the port belongs to the VGA register file.
 pub fn handles_port(port: u16) -> bool {
-    (MONO_BASE..=0x3BF).contains(&port) || (COLOUR_BASE..=COLOUR_END).contains(&port)
+    (MONO_BASE..=0x3BF).contains(&port)
+        || (COLOUR_BASE..=COLOUR_END).contains(&port)
+        // Bochs VBE DISPI index/data belong to the VGA display device; the
+        // emulation dispatcher routes them to the VBE model instead.
+        || port == 0x1CE
+        || port == 0x1CF
 }
 
 use alloc::vec::Vec;

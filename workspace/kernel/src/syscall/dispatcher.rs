@@ -588,6 +588,16 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_VMM_SET_APICV_HW => vmm::sys_vmm_set_apicv_hw(arg1, arg2),
         #[cfg(target_arch = "x86_64")]
         SYS_VMM_SET_VCPU_TSC_OFFSET => vmm::sys_vmm_set_vcpu_tsc_offset(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
+        SYS_VMM_DISPLAY_INFO => vmm::sys_vmm_display_info(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
+        SYS_VMM_DISPLAY_READ => vmm::sys_vmm_display_read(arg1, arg2, arg3, arg4),
+        #[cfg(target_arch = "x86_64")]
+        SYS_VMM_DISPLAY_INPUT => vmm::sys_vmm_display_input(arg1, arg2, arg3, arg4),
+        #[cfg(target_arch = "x86_64")]
+        SYS_VMM_DISK_BEGIN => vmm::sys_vmm_disk_begin(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
+        SYS_VMM_DISK_WRITE => vmm::sys_vmm_disk_write(arg1, arg2, arg3, arg4),
 
         // Storage syscalls (600-699) ========================================
         SYS_VOLUME_READ => volume::sys_volume_read(arg1, arg2, arg3, arg4),

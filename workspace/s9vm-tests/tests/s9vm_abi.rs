@@ -84,8 +84,8 @@ fn p0_block_does_not_collide_with_iommu_block() {
 
 #[test]
 fn abi_version_is_current() {
-    // Version 6: append-only IOMMU mapping surface over version 5.
-    assert_eq!(abi::VMM_ABI_VERSION, 7);
+    // Version 8: append-only display console surface over version 7.
+    assert_eq!(abi::VMM_ABI_VERSION, 8);
 }
 
 #[test]
@@ -531,4 +531,20 @@ fn disk_constants_are_coherent() {
     // 128 KiB is exactly 256 sectors, the capacity documented for the load
     // call.
     assert_eq!(abi::VMM_DISK_DEFAULT_BYTES / abi::VMM_DISK_SECTOR_SIZE, 256);
+    // Chunked disk provisioning (phase 4) exceeds the single-call bound and
+    // stays sector-aligned.
+    assert!(abi::VMM_DISK_MAX_CHUNKED_BYTES > abi::VMM_DISK_MAX_BYTES);
+    assert_eq!(
+        abi::VMM_DISK_MAX_CHUNKED_BYTES % abi::VMM_DISK_SECTOR_SIZE,
+        0
+    );
+    assert!(abi::VMM_DISK_MAX_CHUNKED_BYTES >= 512 * 1024 * 1024);
+}
+
+#[test]
+fn chunked_disk_syscall_numbers_are_stable() {
+    assert_eq!(SYS_VMM_DISK_BEGIN, 608);
+    assert_eq!(SYS_VMM_DISK_WRITE, 609);
+    assert_eq!(SYS_VMM_DISK_BEGIN, SYS_VMM_DISPLAY_INPUT + 1);
+    assert_eq!(SYS_VMM_DISK_WRITE, SYS_VMM_DISK_BEGIN + 1);
 }
