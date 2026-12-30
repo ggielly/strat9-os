@@ -1135,6 +1135,9 @@ pub extern "C" fn smp_main() -> ! {
     crate::serial_println!("[trace][ap] cpu_index={} entering scheduler", cpu_index);
 
     // Wait until BSP has finished scheduler initialization.
+    crate::arch::x86_64::boot_timestamp::tsc_sync_participate(
+        percpu::online_count().max(1) as u64,
+    );
     while !AP_SCHED_GATE_OPEN.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }

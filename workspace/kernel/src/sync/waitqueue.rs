@@ -384,12 +384,8 @@ where
             break Some(value);
         }
 
-        // Arm the timer wake before sleeping. A wake_task racing with
-        // this store sets wake_pending / wakes via BLOCKED_TASKS and is
-        // never lost; the timer tick wakes expired deadlines.
         if let (Some(deadline), Some(task)) = (deadline_ns, task.as_ref()) {
-            task.wake_deadline_ns
-                .store(deadline, core::sync::atomic::Ordering::Relaxed);
+            crate::process::timeout::arm(task, deadline);
         }
 
         block_current_task();
@@ -398,10 +394,8 @@ where
         // popped by wake_one/wake_all, then re-evaluate.
         remove_all(id);
     };
-    // Never leave a stale deadline armed for an unrelated later block.
     if let Some(task) = task.as_ref() {
-        task.wake_deadline_ns
-            .store(0, core::sync::atomic::Ordering::Relaxed);
+        crate::process::timeout::disarm(task);
     }
     outcome
 }

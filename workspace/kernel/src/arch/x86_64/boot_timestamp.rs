@@ -35,26 +35,28 @@
 //! measured frequency rescales the whole boot history and timestamps jump
 //! backwards (e.g. 9.5 s -> 4.8 s on a 4 GHz CPU).
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use super::time_math::{calc_mult, scale_tsc};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// TSC value captured at kernel entry.
 static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
 
-/// Microseconds already elapsed at `BOOT_TSC` (accumulated across recalibrations).
-static BASE_US: AtomicU64 = AtomicU64::new(0);
+/// Nanoseconds already elapsed at `BOOT_TSC` (frozen across recalibrations).
+static BASE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Conversion factor: nanoseconds per TSC tick = MULT >> SHIFT.
+static MULT: AtomicU64 = AtomicU64::new(0);
 
 /// TSC frequency in KHz.  Default 2_000_000 KHz (= 2 GHz) until calibrated.
 static TSC_KHZ: AtomicU64 = AtomicU64::new(2_000_000);
 
-/// Seqlock protecting the `(BASE_US, BOOT_TSC, TSC_KHZ)` triple.
-///
-/// Calibration happens *after* APs are started (the APIC timer is calibrated
-/// late in boot), so an AP can read the triple while the BSP rebases it. A
-/// plain relaxed read could then mix an old `BOOT_TSC` with a new `TSC_KHZ`
-/// and jump (possibly backwards) by seconds. Odd value = write in progress.
+/// Set once the TSC is known to be unusable for global scheduling time.
+static TSC_UNUSABLE: AtomicBool = AtomicBool::new(false);
+
+/// Seqlock protecting the `(BASE_NS, BOOT_TSC, MULT, TSC_KHZ)` tuple.
 static CALIB_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Consistent snapshot of the calibration triple.
+/// Consistent snapshot of `(base_ns, boot_tsc, mult)`.
 #[inline]
 fn snapshot() -> (u64, u64, u64) {
     loop {
@@ -63,27 +65,24 @@ fn snapshot() -> (u64, u64, u64) {
             core::hint::spin_loop();
             continue;
         }
-        let base_us = BASE_US.load(Ordering::Relaxed);
+        let base_ns = BASE_NS.load(Ordering::Relaxed);
         let boot_tsc = BOOT_TSC.load(Ordering::Relaxed);
-        let khz = TSC_KHZ.load(Ordering::Relaxed);
+        let mult = MULT.load(Ordering::Relaxed);
         if CALIB_SEQ.load(Ordering::Acquire) == seq1 {
-            return (base_us, boot_tsc, khz);
+            return (base_ns, boot_tsc, mult);
         }
     }
 }
 
 /// Capture the boot TSC.  Must be called once, as early as possible.
 pub fn init() {
-    BOOT_TSC.store(super::rdtsc(), Ordering::Relaxed);
+    let tsc = super::rdtsc();
+    let khz = TSC_KHZ.load(Ordering::Relaxed);
+    MULT.store(calc_mult(khz), Ordering::Relaxed);
+    BOOT_TSC.store(tsc, Ordering::Release);
 }
 
 /// Refine TSC frequency after timer calibration.
-///
-/// `known_interval_ns` : duration of the reference interval in nanoseconds.
-/// `tsc_delta`          : TSC ticks measured over that interval.
-///
-/// Example: if the APIC timer calibration measured 10 ms (10_000_000 ns)
-/// and `tsc_delta` = 20_000_000 cycles  =>  TSC runs at 2 GHz.
 pub fn calibrate(known_interval_ns: u64, tsc_delta: u64) {
     if known_interval_ns == 0 || tsc_delta == 0 {
         return;
@@ -94,65 +93,107 @@ pub fn calibrate(known_interval_ns: u64, tsc_delta: u64) {
 
 /// Set TSC frequency directly (used for CPUID leaf 0x15 calibration).
 pub fn calibrate_khz(khz: u64) {
-    // Sanity check: reject absurdly low frequencies (< 100 MHz).
     const MIN_SANE_KHZ: u64 = 100_000;
     if khz < MIN_SANE_KHZ {
         return;
     }
-    // Publish the triple under the seqlock: readers on other CPUs may be
-    // running concurrently (APs are already started when the APIC timer is
-    // calibrated) and must never observe a half-rebased epoch.
-    CALIB_SEQ.fetch_add(1, Ordering::AcqRel); // odd: write in progress
-    let boot = BOOT_TSC.load(Ordering::Relaxed);
-    if boot != 0 {
-        // Freeze the time elapsed so far with the old frequency, then rebase
-        // the TSC reference so that the new frequency only applies from now.
-        let now = super::rdtsc();
-        let old_khz = TSC_KHZ.load(Ordering::Relaxed).max(1);
-        let elapsed_us = BASE_US.load(Ordering::Relaxed)
-            + now.wrapping_sub(boot).saturating_mul(1_000) / old_khz;
-        BASE_US.store(elapsed_us, Ordering::Relaxed);
-        BOOT_TSC.store(now, Ordering::Relaxed);
-    }
+    let now_tsc = super::rdtsc();
+    let (old_base, old_boot, old_mult) = snapshot();
+    let old_ns = if old_boot != 0 && old_mult != 0 {
+        old_base.saturating_add(scale_tsc(now_tsc.wrapping_sub(old_boot), old_mult))
+    } else {
+        0
+    };
+    CALIB_SEQ.fetch_add(1, Ordering::AcqRel);
+    BASE_NS.store(old_ns, Ordering::Relaxed);
+    BOOT_TSC.store(now_tsc, Ordering::Relaxed);
+    MULT.store(calc_mult(khz), Ordering::Relaxed);
     TSC_KHZ.store(khz, Ordering::Relaxed);
-    CALIB_SEQ.fetch_add(1, Ordering::Release); // even: snapshot visible
+    CALIB_SEQ.fetch_add(1, Ordering::Release);
 }
 
 /// Milliseconds elapsed since kernel entry.
 #[inline]
 pub fn elapsed_ms() -> u64 {
-    elapsed_us() / 1_000
+    elapsed_ns() / 1_000_000
 }
 
 /// Microseconds elapsed since kernel entry.
 #[inline]
 pub fn elapsed_us() -> u64 {
-    let (base_us, boot, khz) = snapshot();
-    if khz == 0 || boot == 0 {
-        return 0;
-    }
-    // tsc / (khz / 1000) = tsc * 1000 / khz
-    base_us + super::rdtsc().wrapping_sub(boot).saturating_mul(1_000) / khz
+    elapsed_ns() / 1_000
 }
 
 /// Nanoseconds elapsed since kernel entry.
-///
-/// Computed in 128-bit to avoid the overflow of `tsc * 1e9` that would freeze
-/// `elapsed_us`-style scaling after a few weeks of uptime.
 #[inline]
 pub fn elapsed_ns() -> u64 {
-    let (base_us, boot, khz) = snapshot();
-    if khz == 0 || boot == 0 {
-        return 0;
+    let (base_ns, boot, mult) = snapshot();
+    if boot == 0 || mult == 0 {
+        return base_ns;
     }
-    // Read the TSC *after* the snapshot: if a recalibration raced us, the
-    // snapshot is the older epoch and `tsc >= boot` still holds, so the
-    // estimate is only ever slightly too large, never negative.
-    let delta_ns =
-        (super::rdtsc().wrapping_sub(boot) as u128 * 1_000_000_000u128 / khz as u128) as u64;
-    base_us
-        .saturating_mul(1_000)
-        .saturating_add(delta_ns)
+    let delta = super::rdtsc().wrapping_sub(boot);
+    base_ns.saturating_add(scale_tsc(delta, mult))
+}
+
+/// Marks the TSC unusable as the system-wide monotonic clock.
+pub fn mark_tsc_unusable() {
+    TSC_UNUSABLE.store(true, Ordering::Release);
+}
+
+/// True when the CPU advertises an invariant TSC and it was not rejected.
+#[inline]
+pub fn tsc_is_usable() -> bool {
+    tsc_is_invariant() && !TSC_UNUSABLE.load(Ordering::Acquire)
+}
+
+static SYNC_ARRIVED: AtomicU64 = AtomicU64::new(0);
+static SYNC_GO: AtomicU64 = AtomicU64::new(0);
+static SYNC_DONE: AtomicU64 = AtomicU64::new(0);
+static SYNC_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
+static SYNC_MAX: AtomicU64 = AtomicU64::new(0);
+
+fn atomic_min(slot: &AtomicU64, value: u64) {
+    let mut cur = slot.load(Ordering::Relaxed);
+    while value < cur {
+        match slot.compare_exchange_weak(cur, value, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+fn atomic_max(slot: &AtomicU64, value: u64) {
+    let mut cur = slot.load(Ordering::Relaxed);
+    while value > cur {
+        match slot.compare_exchange_weak(cur, value, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+/// One-shot boot rendezvous comparing TSC readings across all online CPUs.
+pub fn tsc_sync_participate(total: u64) {
+    if total <= 1 {
+        return;
+    }
+    if SYNC_ARRIVED.fetch_add(1, Ordering::AcqRel) + 1 == total {
+        SYNC_GO.store(super::rdtsc(), Ordering::Release);
+    } else {
+        while SYNC_GO.load(Ordering::Acquire) == 0 {
+            core::hint::spin_loop();
+        }
+    }
+    let sample = super::rdtsc();
+    atomic_min(&SYNC_MIN, sample);
+    atomic_max(&SYNC_MAX, sample);
+    if SYNC_DONE.fetch_add(1, Ordering::AcqRel) + 1 == total {
+        let spread = SYNC_MAX.load(Ordering::Acquire).saturating_sub(SYNC_MIN.load(Ordering::Acquire));
+        let tolerance = tsc_khz().saturating_mul(100);
+        if spread > tolerance {
+            mark_tsc_unusable();
+        }
+    }
 }
 
 /// True when the CPU advertises an invariant TSC (CPUID.80000007H:EDX[8]).

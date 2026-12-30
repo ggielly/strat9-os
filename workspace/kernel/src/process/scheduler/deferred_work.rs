@@ -59,8 +59,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 pub enum DeferredWork {
     /// Process interval timers (ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF).
     IntervalTimers = 1 << 0,
-    /// Check wake deadlines and wake expired tasks.
-    WakeDeadlines = 1 << 1,
+    /// Drain expired per-CPU timers and rearm.
+    Timers = 1 << 1,
     /// Per-task Fair class accounting (runnable_len, tick_update_wait).
     PerTaskAccounting = 1 << 2,
     /// Poll NICs (link watchdog, TX reclaim). Never in hardirq: the
@@ -144,7 +144,7 @@ pub fn raise_deferred_work(work: DeferredWork) {
 /// processing that was previously done inline in hardirq.
 pub fn raise_tick_deferred_work() {
     raise_deferred_work(DeferredWork::IntervalTimers);
-    raise_deferred_work(DeferredWork::WakeDeadlines);
+    raise_deferred_work(DeferredWork::Timers);
     raise_deferred_work(DeferredWork::PerTaskAccounting);
 }
 
@@ -234,9 +234,8 @@ pub fn process_deferred_work() -> bool {
             crate::process::timer::tick_all_timers(current_time_ns);
         }
 
-        if pending & DeferredWork::WakeDeadlines as u32 != 0 {
-            let current_time_ns = super::now_ns();
-            super::timer_ops::check_wake_deadlines(current_time_ns);
+        if pending & DeferredWork::Timers as u32 != 0 {
+            super::timer_ops::timer_bh();
         }
 
         if pending & DeferredWork::PerTaskAccounting as u32 != 0 {

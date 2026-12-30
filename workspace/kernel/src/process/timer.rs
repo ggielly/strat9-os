@@ -145,6 +145,10 @@ impl ITimerState {
         }
     }
 
+    pub fn next_expiration_ns(&self) -> u64 {
+        self.next_expiration.load(Ordering::Acquire)
+    }
+
     /// Get current timer value (time until next expiration)
     pub fn get(&self, current_time_ns: u64) -> ITimerVal {
         let next = self.next_expiration.load(Ordering::Relaxed);
@@ -287,7 +291,7 @@ pub fn tick_all_timers(current_time_ns: u64) {
         }
         let mut task_n: usize = 0;
         for task in sched.all_tasks.values() {
-            for which in [ITimerWhich::Real, ITimerWhich::Virtual, ITimerWhich::Prof] {
+            for which in [ITimerWhich::Virtual, ITimerWhich::Prof] {
                 if task.itimers.get(which).check_expired(current_time_ns) {
                     if let Some(sig) = Signal::from_u32(which.signal()) {
                         task.pending_signals.add(sig);

@@ -519,6 +519,9 @@ pub fn sys_setitimer(
 
     if let Some(new_value) = new_value {
         timer.set(&new_value, current_time_ns);
+        if which == ITimerWhich::Real {
+            crate::process::timeout::arm_itimer_real(&task);
+        }
     }
 
     Ok(0)

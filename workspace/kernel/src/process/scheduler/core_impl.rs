@@ -104,8 +104,6 @@ impl GlobalSchedState {
         GlobalSchedState {
             all_tasks: BTreeMap::new(),
             task_cpu: BTreeMap::new(),
-            wake_deadlines: BTreeMap::new(),
-            wake_deadline_of: BTreeMap::new(),
             zombies: BTreeMap::new(),
             class_table: crate::process::sched::SchedClassTable::default(),
         }
@@ -329,7 +327,7 @@ impl GlobalSchedState {
     /// Performs the clear task wake deadline locked operation.
     pub fn clear_task_wake_deadline_locked(&mut self, id: TaskId) -> bool {
         if let Some(task) = self.all_tasks.get(&id) {
-            task.wake_deadline_ns.store(0, Ordering::Relaxed);
+            crate::process::timeout::disarm(task);
             true
         } else {
             false
@@ -342,7 +340,7 @@ impl GlobalSchedState {
             return self.clear_task_wake_deadline_locked(id);
         }
         if let Some(task) = self.all_tasks.get(&id) {
-            task.wake_deadline_ns.store(deadline, Ordering::Relaxed);
+            crate::process::timeout::arm(task, deadline);
             true
         } else {
             false

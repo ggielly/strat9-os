@@ -1109,12 +1109,6 @@ pub struct GlobalSchedState {
     pub(crate) all_tasks: BTreeMap<TaskId, Arc<Task>>,
     /// Map TaskId -> CPU index (for wake/resume routing)
     task_cpu: BTreeMap<TaskId, usize>,
-    /// Deadline -> task ids map for sleeping tasks (ordered wakeups).
-    #[allow(dead_code)]
-    wake_deadlines: BTreeMap<u64, alloc::vec::Vec<TaskId>>,
-    /// Task -> deadline reverse index.
-    #[allow(dead_code)]
-    wake_deadline_of: BTreeMap<TaskId, u64>,
     /// Zombie exit statuses: child -> (exit_code, pid)
     zombies: BTreeMap<TaskId, (i32, Pid)>,
     /// Scheduler class table (pick order, steal order, class metadata)

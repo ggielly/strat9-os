@@ -184,6 +184,8 @@ pub fn exit_current_task(exit_code: i32) -> ! {
                     p
                 };
                 let _ = sched.clear_task_wake_deadline_locked(current_id);
+    crate::process::timeout::disarm(&current);
+    crate::process::timeout::disarm_itimer_real(&current);
                 // Drop any per-CPU signal hint still tagged with this task so
                 // it cannot force the scheduler-lock fallback on another CPU.
                 crate::arch::percpu::clear_signal_hint_for_task(current_id.as_u64());
@@ -908,7 +910,11 @@ pub fn block_current_task() {
 /// the task's `wake_pending` flag so that `block_current_task()` will see
 /// the pending wakeup and return immediately without actually blocking.
 pub fn wake_task(id: TaskId) -> bool {
-    wake_task_with(id, false)
+    wake_task_with(id, false, None)
+}
+
+pub fn wake_task_deadline(id: TaskId, deadline_ns: u64) -> bool {
+    wake_task_with(id, false, Some(deadline_ns))
 }
 
 /// Like [`wake_task`], but place the woken task on the **calling** CPU when
@@ -920,10 +926,10 @@ pub fn wake_task(id: TaskId) -> bool {
 /// way. This is a placement hint, not a scheduling-context donation: the
 /// local scheduler class still decides when the woken task runs.
 pub fn wake_task_here(id: TaskId) -> bool {
-    wake_task_with(id, true)
+    wake_task_with(id, true, None)
 }
 
-fn wake_task_with(id: TaskId, here: bool) -> bool {
+fn wake_task_with(id: TaskId, here: bool, expected_deadline: Option<u64>) -> bool {
     let saved_flags = save_flags_and_cli();
 
     // --- Primary path: task is in BLOCKED_TASKS ---
@@ -934,7 +940,18 @@ fn wake_task_with(id: TaskId, here: bool) -> bool {
     {
         lockdep_acquire(LockRank::Blocked, None);
         let mut blocked = super::BLOCKED_TASKS.lock();
-        if let Some(task) = blocked.remove(&id) {
+        let mut deadline_matches = true;
+        if let Some(expected) = expected_deadline {
+            deadline_matches = blocked
+                .get(&id)
+                .map(|t| t.wake_deadline_ns.load(core::sync::atomic::Ordering::Relaxed) == expected)
+                .unwrap_or(false);
+        }
+        if let Some(task) = if deadline_matches {
+            blocked.remove(&id)
+        } else {
+            None
+        } {
             task.end_block();
             if crate::trace::enabled(crate::trace::category::SCHED_WAKE) {
                 crate::trace::record(
@@ -996,10 +1013,24 @@ fn wake_task_with(id: TaskId, here: bool) -> bool {
         lockdep_acquire(LockRank::Global, None);
         let mut scheduler = GLOBAL_SCHED_STATE.lock();
         if let Some(ref mut sched) = *scheduler {
-            let (fallback_woken, fallback_ipi) = sched.wake_task_locked(id);
-            woken = fallback_woken;
-            if ipi_cpu.is_none() {
-                ipi_cpu = fallback_ipi;
+            let deadline_matches = match expected_deadline {
+                Some(expected) => sched
+                    .all_tasks
+                    .get(&id)
+                    .map(|t| {
+                        t.wake_deadline_ns
+                            .load(core::sync::atomic::Ordering::Relaxed)
+                            == expected
+                    })
+                    .unwrap_or(false),
+                None => true,
+            };
+            if deadline_matches {
+                let (fallback_woken, fallback_ipi) = sched.wake_task_locked(id);
+                woken = fallback_woken;
+                if ipi_cpu.is_none() {
+                    ipi_cpu = fallback_ipi;
+                }
             }
         }
         lockdep_release(LockRank::Global);

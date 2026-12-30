@@ -93,6 +93,10 @@ pub fn handle_interrupt() {
     TICKS.fetch_add(1, Ordering::AcqRel);
 }
 
+pub fn program_deadline(_deadline_ns: u64) {}
+
+pub fn stop_local_timer() {}
+
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Acquire)
 }

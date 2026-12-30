@@ -33,26 +33,25 @@ pub fn sleep_current_task_ticks(ticks: u64) {
         yield_task();
         return;
     }
+    sleep_ns(ticks.saturating_mul(crate::arch::timer::NS_PER_TICK));
+}
 
-    let Some(task_id) = current_task_id() else {
+/// Sleep the current task for at least `duration_ns` nanoseconds.
+pub fn sleep_ns(duration_ns: u64) {
+    if duration_ns == 0 {
+        yield_task();
+        return;
+    }
+    let Some(task) = current_task_clone() else {
         yield_task();
         return;
     };
-    let Some(task) = get_task_by_id(task_id) else {
-        yield_task();
-        return;
-    };
-
-    let deadline =
-        super::now_ns().saturating_add(ticks.saturating_mul(crate::arch::timer::NS_PER_TICK));
-    task.wake_deadline_ns
-        .store(deadline, core::sync::atomic::Ordering::Relaxed);
-
+    let deadline = super::now_ns().saturating_add(duration_ns);
+    crate::process::timeout::arm(&task, deadline);
     while super::now_ns() < deadline {
         block_current_task();
     }
-    task.wake_deadline_ns
-        .store(0, core::sync::atomic::Ordering::Relaxed);
+    crate::process::timeout::disarm(&task);
 }
 
 /// Initialize the scheduler

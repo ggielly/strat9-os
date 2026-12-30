@@ -34,6 +34,120 @@ static FIRST_TICK_FORCE_RESCHED: [AtomicBool; crate::arch::percpu::MAX_CPUS] =
 static CPU_LOCAL_TICKS: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::arch::percpu::MAX_CPUS];
 
+static NEXT_TICK_NS: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::arch::percpu::MAX_CPUS];
+
+static MISSED_TICKS: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::arch::percpu::MAX_CPUS];
+
+const MIN_DELTA_NS: u64 = 20_000;
+
+pub fn timer_start_cpu(cpu: usize) {
+    if cpu >= crate::arch::percpu::MAX_CPUS {
+        return;
+    }
+    crate::timer_queue::ensure_cpu(cpu);
+    let now = now_ns();
+    let ncpus = super::active_cpu_count().max(1) as u64;
+    let offset = (cpu as u64 % ncpus).saturating_mul(crate::arch::timer::NS_PER_TICK / ncpus);
+    let next = now
+        .saturating_add(crate::arch::timer::NS_PER_TICK)
+        .saturating_add(offset);
+    NEXT_TICK_NS[cpu].store(next, Ordering::Release);
+    rearm_cpu(cpu, now, false);
+}
+
+fn rearm_cpu(cpu: usize, now: u64, skip_due: bool) {
+    if cpu >= crate::arch::percpu::MAX_CPUS {
+        return;
+    }
+    let tick = NEXT_TICK_NS[cpu].load(Ordering::Acquire);
+    if tick == 0 {
+        return;
+    }
+    let next_timer = if skip_due {
+        crate::timer_queue::next_after(cpu, now)
+    } else {
+        crate::timer_queue::next_deadline(cpu)
+    };
+    let mut target = match next_timer {
+        Some(deadline) if deadline < tick => deadline,
+        _ => tick,
+    };
+    if target <= now {
+        target = now.saturating_add(MIN_DELTA_NS);
+    }
+    if target != 0 {
+        crate::arch::timer::program_deadline(target);
+    }
+}
+
+pub fn rearm_current_cpu() {
+    let cpu = current_cpu_index();
+    let now = now_ns();
+    rearm_cpu(cpu, now, false);
+}
+
+pub fn rearm_cpu_remote(cpu: usize) {
+    if cpu < crate::arch::percpu::MAX_CPUS
+        && cpu != current_cpu_index()
+        && cpu_is_valid(cpu)
+    {
+        super::send_resched_ipi_to_cpu(cpu);
+    }
+}
+
+pub fn missed_ticks(cpu: usize) -> u64 {
+    if cpu >= crate::arch::percpu::MAX_CPUS {
+        return 0;
+    }
+    MISSED_TICKS[cpu].load(Ordering::Relaxed)
+}
+
+/// Entry point for the LAPIC timer interrupt. Returns true when a tick ran.
+pub fn timer_irq_handler() -> bool {
+    let cpu = current_cpu_index();
+    if cpu >= crate::arch::percpu::MAX_CPUS {
+        return false;
+    }
+    let mut ticked = false;
+    let now = now_ns();
+    let mut next = NEXT_TICK_NS[cpu].load(Ordering::Acquire);
+    if next == 0 {
+        next = now.saturating_add(crate::arch::timer::NS_PER_TICK);
+    }
+    let mut due = 0u32;
+    while now >= next && due < 32 {
+        timer_tick();
+        ticked = true;
+        next = next.saturating_add(crate::arch::timer::NS_PER_TICK);
+        due += 1;
+    }
+    if now >= next {
+        let missed = (now - next) / crate::arch::timer::NS_PER_TICK + 1;
+        MISSED_TICKS[cpu].fetch_add(missed, Ordering::Relaxed);
+        next = now.saturating_add(crate::arch::timer::NS_PER_TICK);
+        timer_tick();
+        ticked = true;
+    }
+    NEXT_TICK_NS[cpu].store(next, Ordering::Release);
+    crate::timer_queue::expire(cpu, now);
+    rearm_cpu(cpu, now, true);
+    super::deferred_work::raise_deferred_work(super::deferred_work::DeferredWork::Timers);
+    ticked
+}
+
+/// Deferred timer processing: drain due callbacks then rearm.
+pub fn timer_bh() {
+    let cpu = current_cpu_index();
+    let now = now_ns();
+    crate::timer_queue::expire(cpu, now);
+    if crate::process::timeout::overflow_count() != 0 {
+        check_wake_deadlines(now);
+    }
+    rearm_cpu(cpu, now_ns(), false);
+}
+
 // Force a reschedule at least every N ticks per CPU, regardless of GLOBAL_SCHED_STATE
 // lock availability. This guarantees kernel tasks (shell, idle) get CPU time
 // even if timer_tick consistently loses the scheduler lock race with the other CPU.
@@ -56,9 +170,10 @@ pub fn timer_tick() {
         &super::perf_counters::IRQ_TIMER_COUNT,
     );
 
-    // Feed TSC low bits into the entropy pool (every tick).
-    crate::entropy::add_entropy(2, crate::arch::rdtsc());
     let cpu_idx = crate::arch::percpu::current_cpu_index();
+    if cpu_idx < crate::arch::percpu::MAX_CPUS {
+        crate::timer_queue::expire(cpu_idx, now_ns());
+    }
 
     if cpu_is_valid(cpu_idx) {
         CPU_TOTAL_TICKS[cpu_idx].fetch_add(1, Ordering::Relaxed);
@@ -187,6 +302,9 @@ pub(super) fn check_wake_deadlines(current_time_ns: u64) {
     let mut to_wake = [TaskId::from_u64(0); BATCH];
     let mut count = 0usize;
     for (id, task) in blocked.iter() {
+        if task.wake_timer.load(Ordering::Acquire) != 0 {
+            continue;
+        }
         let deadline = task.wake_deadline_ns.load(Ordering::Relaxed);
         if deadline != 0 && current_time_ns >= deadline {
             if count < BATCH {

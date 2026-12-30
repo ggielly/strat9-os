@@ -45,6 +45,8 @@ pub mod serial;
 pub mod smp;
 pub mod speaker;
 pub mod syscall;
+pub mod time_math;
+pub mod timebase;
 pub mod timer;
 pub mod tlb;
 pub mod tss;

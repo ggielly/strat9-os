@@ -219,62 +219,48 @@ pub fn sys_nanosleep(req_ptr: u64, rem_ptr: u64) -> Result<u64, SyscallError> {
     }
 
     let sleep_duration_ns = req.to_nanos();
-    let current_ns = current_time_ns();
-    let wake_deadline_ns = current_ns.saturating_add(sleep_duration_ns);
+    let wake_deadline_ns = current_time_ns().saturating_add(sleep_duration_ns);
+    sleep_until_ns(wake_deadline_ns, rem_ptr, true)
+}
 
-    // Get current task ID
-    let task_id = current_task_id().ok_or_else(|| SyscallError::PermissionDenied)?; // EPERM
+fn sleep_until_ns(
+    deadline_ns: u64,
+    rem_ptr: u64,
+    write_rem: bool,
+) -> Result<u64, SyscallError> {
+    let task = crate::process::current_task_clone()
+        .ok_or(SyscallError::PermissionDenied)?;
+    crate::process::timeout::arm(&task, deadline_ns);
 
-    // Set the wake deadline on the task
-    if let Some(task) = crate::process::get_task_by_id(task_id) {
-        task.wake_deadline_ns
-            .store(wake_deadline_ns, Ordering::Relaxed);
-    }
-
-    // Block the current task - it will be woken by:
-    // 1. timer_tick() when the deadline expires (check_wake_deadlines)
-    // 2. A signal (in which case we return EINTR)
-
-    // Check for pending signals before blocking
-    if let Some(task) = crate::process::get_task_by_id(task_id) {
-        let pending = task.pending_signals.get_mask();
-        let blocked = task.blocked_signals.get_mask();
-        let unblocked_pending = pending & !blocked;
-        if unblocked_pending != 0 {
-            // Clear the deadline since we're not sleeping
-            task.wake_deadline_ns.store(0, Ordering::Relaxed);
-            return Err(SyscallError::Interrupted); // EINTR
-        }
+    let pending = task.pending_signals.get_mask();
+    let blocked = task.blocked_signals.get_mask();
+    if (pending & !blocked) != 0 {
+        crate::process::timeout::disarm(&task);
+        return Err(SyscallError::Interrupted);
     }
 
     loop {
         block_current_task();
-
-        if let Some(task) = crate::process::get_task_by_id(task_id) {
-            let deadline = task.wake_deadline_ns.load(Ordering::Relaxed);
-            let now = current_time_ns();
-
-            if deadline == 0 || now >= deadline {
-                task.wake_deadline_ns.store(0, Ordering::Relaxed);
-                return Ok(0);
+        let now = current_time_ns();
+        let deadline = task.wake_deadline_ns.load(Ordering::Relaxed);
+        if deadline == 0 || now >= deadline_ns {
+            crate::process::timeout::disarm(&task);
+            return Ok(0);
+        }
+        if crate::process::has_pending_signals() {
+            crate::process::timeout::disarm(&task);
+            if write_rem && rem_ptr != 0 {
+                let remaining = TimeSpec::from_nanos(deadline.saturating_sub(now));
+                let rem_slice = UserSliceReadWrite::new(
+                    rem_ptr,
+                    core::mem::size_of::<TimeSpec>() as usize,
+                )
+                .map_err(|_| SyscallError::Fault)?;
+                rem_slice
+                    .write_val(&remaining)
+                    .map_err(|_| SyscallError::Fault)?;
             }
-
-            if crate::process::has_pending_signals() {
-                task.wake_deadline_ns.store(0, Ordering::Relaxed);
-                if rem_ptr != 0 {
-                    let remaining_ns = deadline - now;
-                    let remaining = TimeSpec::from_nanos(remaining_ns);
-                    let rem_slice =
-                        UserSliceReadWrite::new(rem_ptr, core::mem::size_of::<TimeSpec>() as usize)
-                            .map_err(|_| SyscallError::Fault)?;
-                    rem_slice
-                        .write_val(&remaining)
-                        .map_err(|_| SyscallError::Fault)?;
-                }
-                return Err(SyscallError::Interrupted);
-            }
-        } else {
-            return Err(SyscallError::Fault);
+            return Err(SyscallError::Interrupted);
         }
     }
 }
@@ -366,56 +352,5 @@ pub fn sys_clock_nanosleep(
         current_ns.saturating_add(sleep_duration_ns)
     };
 
-    // Get current task ID
-    let task_id = current_task_id().ok_or_else(|| SyscallError::PermissionDenied)?;
-
-    // Set the wake deadline on the task
-    if let Some(task) = crate::process::get_task_by_id(task_id) {
-        task.wake_deadline_ns
-            .store(wake_deadline_ns, Ordering::Relaxed);
-    }
-
-    // Check for pending signals before blocking
-    if let Some(task) = crate::process::get_task_by_id(task_id) {
-        let pending = task.pending_signals.get_mask();
-        let blocked = task.blocked_signals.get_mask();
-        let unblocked_pending = pending & !blocked;
-        if unblocked_pending != 0 {
-            task.wake_deadline_ns.store(0, Ordering::Relaxed);
-            return Err(SyscallError::Interrupted);
-        }
-    }
-
-    loop {
-        block_current_task();
-
-        if let Some(task) = crate::process::get_task_by_id(task_id) {
-            let deadline = task.wake_deadline_ns.load(Ordering::Relaxed);
-            let now = current_time_ns();
-
-            if deadline == 0 || now >= deadline {
-                task.wake_deadline_ns.store(0, Ordering::Relaxed);
-                return Ok(0);
-            }
-
-            if crate::process::has_pending_signals() {
-                task.wake_deadline_ns.store(0, Ordering::Relaxed);
-
-                // Write remaining time only in relative mode
-                if (flags & TIMER_ABSTIME) == 0 && rem_ptr != 0 {
-                    let remaining_ns = deadline - now;
-                    let remaining = TimeSpec::from_nanos(remaining_ns);
-                    let rem_slice =
-                        UserSliceReadWrite::new(rem_ptr, core::mem::size_of::<TimeSpec>() as usize)
-                            .map_err(|_| SyscallError::Fault)?;
-                    rem_slice
-                        .write_val(&remaining)
-                        .map_err(|_| SyscallError::Fault)?;
-                }
-                return Err(SyscallError::Interrupted);
-            }
-        } else {
-            return Err(SyscallError::Fault);
-        }
-    }
+    sleep_until_ns(wake_deadline_ns, rem_ptr, (flags & TIMER_ABSTIME) == 0)
 }

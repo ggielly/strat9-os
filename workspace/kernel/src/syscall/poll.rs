@@ -122,9 +122,9 @@ fn wait_poll_tick(deadline_ns: Option<u64>) -> Result<(), SyscallError> {
         }
         None => now.saturating_add(POLL_POLL_INTERVAL_NS),
     };
-    task.wake_deadline_ns.store(wake_ns, Ordering::Relaxed);
+    crate::process::timeout::arm(&task, wake_ns);
     block_current_task();
-    task.wake_deadline_ns.store(0, Ordering::Relaxed);
+    crate::process::timeout::disarm(&task);
     if crate::process::has_pending_signals() {
         return Err(SyscallError::Interrupted);
     }

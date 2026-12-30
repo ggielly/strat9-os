@@ -233,6 +233,14 @@ pub mod process {
         }
     }
 
+    pub mod timeout {
+        use super::*;
+        pub fn arm(_task: &Arc<Task>, _deadline_ns: u64) -> bool {
+            true
+        }
+        pub fn disarm(_task: &Arc<Task>) {}
+    }
+
     pub mod signal {
         pub fn has_pending_signals() -> bool {
             false
@@ -343,6 +351,10 @@ macro_rules! e9_println {
 // so their internal `use super::...` references keep working.
 #[path = "mirror/sync.rs"]
 pub mod sync;
+#[path = "../../kernel/src/timer_queue.rs"]
+pub mod timer_queue;
+#[path = "../../kernel/src/arch/x86_64/time_math.rs"]
+pub mod time_math;
 
 /// Mirror of kernel/src/syscall : only the pieces pure modules need.
 #[path = "mirror/syscall.rs"]

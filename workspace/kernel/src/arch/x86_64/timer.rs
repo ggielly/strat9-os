@@ -29,27 +29,10 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use x86_64::instructions::port::Port;
 
-/// Monotonic nanosecond clock shared by all CPUs.
-///
-/// Uses the TSC when the CPU advertises an invariant TSC; otherwise falls back
-/// to the BSP tick counter (coarse, and only as good as the BSP's timer).
-/// Scheduling decisions, wake deadlines and syscall timeouts must use this
-/// clock rather than the per-BSP `TICK_COUNT`.
-#[inline]
-pub fn monotonic_ns() -> u64 {
-    if super::boot_timestamp::tsc_is_invariant() {
-        super::boot_timestamp::elapsed_ns()
-    } else {
-        crate::process::scheduler::ticks()
-            .saturating_mul(NS_PER_TICK)
-    }
-}
+pub use super::timebase::monotonic_ns;
 
-/// Kernel timer frequency in Hz.
-///
-/// All tick-to-time conversions must use this constant.
-/// 1000 Hz => 1 ms per tick, good balance between latency and overhead.
-pub const TIMER_HZ: u64 = 1000;
+/// Coarse scheduler tick frequency in Hz.
+pub const TIMER_HZ: u64 = 100;
 
 /// Nanoseconds per timer tick (derived from TIMER_HZ).
 pub const NS_PER_TICK: u64 = 1_000_000_000 / TIMER_HZ;
@@ -402,87 +385,62 @@ pub fn calibrate_apic_timer() -> u32 {
     elapsed
 }
 
-/// Start the APIC timer in periodic mode.
-///
-/// `ticks_per_10ms` is the calibrated tick count from `calibrate_apic_timer()`.
-/// The timer fires at vector 0x20 (same as PIT timer) at `TIMER_HZ`.
+/// Configure the local APIC timer in one-shot mode.
 pub fn start_apic_timer(ticks_per_10ms: u32) {
     use super::apic;
-
-    log::info!("========================================");
-    log::info!("APIC TIMER START");
-    log::info!("========================================");
 
     if ticks_per_10ms == 0 {
         log::warn!("APIC timer: cannot start with 0 ticks");
         return;
     }
-
-    log::info!("Ticks per 10ms: {}", ticks_per_10ms);
-    let initial_count = ((ticks_per_10ms as u64) * 100 / TIMER_HZ) as u32;
-    log::info!(
-        "Target frequency: {}Hz ({} tick period)",
-        TIMER_HZ,
-        initial_count
-    );
-
-    // Ensure the LAPIC timer vector is routed in the IDT before unmasking it.
+    APIC_TICKS_PER_10MS.store(ticks_per_10ms, Ordering::Release);
     super::idt::register_lapic_timer_vector(apic::LVT_TIMER_VECTOR);
-
-    // SAFETY: APIC is initialized
     unsafe {
-        // Set divide to 16 (same as calibration)
-        let divide_val = apic::read_reg(apic::REG_TIMER_DIVIDE);
-        log::info!("APIC timer divide register before: 0x{:08X}", divide_val);
         apic::write_reg(apic::REG_TIMER_DIVIDE, 0x03);
-        let divide_val_after = apic::read_reg(apic::REG_TIMER_DIVIDE);
-        log::info!(
-            "APIC timer divide register after: 0x{:08X}",
-            divide_val_after
-        );
-
-        // Configure LVT Timer: periodic mode on dedicated LAPIC timer vector
-        let lvt_before = apic::read_reg(apic::REG_LVT_TIMER);
-        log::info!("LVT Timer register before: 0x{:08X}", lvt_before);
-
-        let lvt_config = apic::LVT_TIMER_PERIODIC | (apic::LVT_TIMER_VECTOR as u32);
-        log::info!(
-            "LVT Timer config: 0x{:08X} (periodic + vector {:#x})",
-            lvt_config,
-            apic::LVT_TIMER_VECTOR
-        );
-        apic::write_reg(apic::REG_LVT_TIMER, lvt_config);
-
-        let lvt_after = apic::read_reg(apic::REG_LVT_TIMER);
-        log::info!("LVT Timer register after: 0x{:08X}", lvt_after);
-
+        apic::write_reg(apic::REG_LVT_TIMER, apic::LVT_TIMER_VECTOR as u32);
         stop_pit();
-
-        // Set initial count (10 ms calibration scaled to one TIMER_HZ tick).
-        log::info!(
-            "Setting timer initial count to: {} (0x{:08X})",
-            initial_count,
-            initial_count
-        );
-        apic::write_reg(apic::REG_TIMER_INIT, initial_count);
-
-        let init_verify = apic::read_reg(apic::REG_TIMER_INIT);
-        log::info!(
-            "Timer initial count verified: {} (0x{:08X})",
-            init_verify,
-            init_verify
-        );
+        apic::write_reg(apic::REG_TIMER_INIT, 0);
     }
-
-    APIC_TIMER_ACTIVE.store(true, Ordering::Relaxed);
-
+    APIC_TIMER_ACTIVE.store(true, Ordering::Release);
+    crate::process::scheduler::timer_start_cpu(crate::arch::percpu::current_cpu_index());
     log::info!(
-        "APIC timer: started periodic mode, vector={:#x}, count={} ({}Hz)",
+        "APIC timer: one-shot mode, vector={:#x}, {} ticks/10ms",
         apic::LVT_TIMER_VECTOR,
-        initial_count,
-        TIMER_HZ,
+        ticks_per_10ms
     );
-    log::info!("========================================");
+}
+
+/// Program the next one-shot deadline on the current CPU.
+pub fn program_deadline(deadline_ns: u64) {
+    use super::apic;
+
+    if !APIC_TIMER_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let per_10ms = APIC_TICKS_PER_10MS.load(Ordering::Acquire) as u128;
+    if per_10ms == 0 {
+        return;
+    }
+    let now = monotonic_ns();
+    let delta = deadline_ns.saturating_sub(now);
+    let ticks = ((delta as u128 * per_10ms + 9_999_999) / 10_000_000)
+        .clamp(1, u32::MAX as u128) as u32;
+    unsafe {
+        apic::write_reg(apic::REG_LVT_TIMER, apic::LVT_TIMER_VECTOR as u32);
+        apic::write_reg(apic::REG_TIMER_INIT, ticks);
+    }
+}
+
+/// Stop the local APIC timer.
+pub fn stop_local_timer() {
+    use super::apic;
+    if !APIC_TIMER_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    unsafe {
+        apic::write_reg(apic::REG_LVT_TIMER, apic::LVT_TIMER_MASKED);
+        apic::write_reg(apic::REG_TIMER_INIT, 0);
+    }
 }
 
 /// Return the cached calibration value (ticks per 10ms).
