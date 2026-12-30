@@ -3389,6 +3389,9 @@ fn pci_virtio_msix_notification_reaches_local_apic() {
 fn enable_vga_chain4(devices: &mut Devices) {
     devices.vga.write(0x3C4, 4);
     devices.vga.write(0x3C5, 0x0E);
+    // Mode 13h doubleword addressing (CR14 bit 6), as programmed by the BIOS.
+    devices.vga.write(0x3D4, 0x14);
+    devices.vga.write(0x3D5, 0x40);
 }
 
 #[test]
@@ -3617,12 +3620,6 @@ fn ept_vga_rep_movsb_copies_both_directions() {
     assert_eq!(
         &memory.bytes[DATA_PAGE as usize..DATA_PAGE as usize + 4],
         &[0xA0, 0xA1, 0xA2, 0xA3]
-    );
-
-    device_write_guest(&mut memory, DATA_PAGE + 0x10, &[0x50, 0x51, 0x52, 0x53]);
-    guest.rip = rip;
-    guest.regs[1] = 4;
-    guest.regA3]
     );
 
     device_write_guest(&mut memory, DATA_PAGE + 0x10, &[0x50, 0x51, 0x52, 0x53]);

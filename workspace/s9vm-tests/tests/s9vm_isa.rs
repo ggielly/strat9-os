@@ -125,10 +125,10 @@ fn vga_crtc_and_sequencer_registers_round_trip() {
 fn vga_attribute_controller_selects_index_with_bit_five() {
     let mut model = Vga::new();
     model.write(0x3C0, 0x20 | 0x03); // index 3
-    model.write(0x3C0, 0x42); // data
+    model.write(0x3C0, 0x42); // data, palette registers keep 6 bits
     assert_eq!(model.attribute_index(), 0x04, "index auto-increments");
     model.write(0x3C0, 0x20 | 0x03);
-    assert_eq!(model.read(0x3C1), Some(0x42));
+    assert_eq!(model.read(0x3C1), Some(0x02));
 }
 
 #[test]

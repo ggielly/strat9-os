@@ -332,7 +332,11 @@ fn planar_offsets_are_bounded_and_never_panic() {
     // Offsets are masked to 17 bits before the plane bound.
     model.mem_write(0x2_FFFF, 0x12);
     assert_eq!(model.plane_byte(0, 0xFFFF), 0x12);
+    // Low 17 bits = 0x1FFFF is out of the plane and ignored.
     model.mem_write(0xFFFF_FFFF, 0x34);
+    assert_eq!(model.plane_byte(0, 0xFFFF), 0x12);
+    // Low 17 bits = 0x0FFFF writes the last plane byte.
+    model.mem_write(0x4_FFFF, 0x34);
     assert_eq!(model.plane_byte(0, 0xFFFF), 0x34);
 }
 
