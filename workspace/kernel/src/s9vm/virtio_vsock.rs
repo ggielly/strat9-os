@@ -31,12 +31,11 @@
 //! queued on RX with source and destination swapped.
 use alloc::{collections::VecDeque, vec::Vec};
 
-use super::state::{read_section, write_section, StateError, StateIo};
 use super::virtio::{
-    apply_status, read_queue_state, read_split_queue, validate_interrupt_status, validate_queue_state,
-    validate_select,
-    validate_status, write_queue_state, write_split_queue, DeviceFeatures, QueueBudget,
-    QueueMemory, QueueNotify, QueueState, SplitQueue, MAX_HEADS_PER_NOTIFY,
+    apply_status, decode_queue_snapshot, decode_snapshot_header, decode_transport,
+    encode_queue_snapshot, encode_snapshot_header, encode_transport, has_snapshot_header, snap_u32,
+    DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState, SnapshotReader, SplitQueue,
+    TransportState, MAX_HEADS_PER_NOTIFY, SNAPSHOT_KIND_VSOCK,
 };
 
 /// Transport signature.
@@ -53,6 +52,8 @@ pub const QUEUE_NUM_MAX: u16 = 256;
 pub const QUEUE_RX: u32 = 0;
 /// TX queue index (guest to host).
 pub const QUEUE_TX: u32 = 1;
+/// Feature offer advertised by this device.
+const FEATURE_OFFER: u64 = (feature_hi::VERSION_1 as u64) << 32;
 /// Size of the `virtio_vsock_hdr` prefix.
 pub const HEADER_SIZE: usize = 44;
 /// Maximum payload accepted in one packet.
@@ -257,122 +258,55 @@ impl VirtioVsock {
         self.responses
     }
 
-    /// Serialises the complete transport, counters and pending RX packets.
+    /// Serialises transport/queue state, counters and pending RX packets.
+    ///
+    /// Layout (little-endian): `S9DV` header, transport/feature block, receive
+    /// and transmit `QueueState`s with split-queue cursors, request/response
+    /// counters, pending packet count and length-prefixed packets.
     pub fn snapshot_state(&self) -> Vec<u8> {
-        let mut capacity = 192;
+        let mut out = Vec::new();
+        encode_snapshot_header(&mut out, SNAPSHOT_KIND_VSOCK);
+        encode_transport(
+            &mut out,
+            &TransportState {
+                status: self.status,
+                features: self.features,
+                feature_select: self.feature_select,
+                queue_select: self.queue_select,
+                interrupt_status: self.interrupt_status,
+                config_generation: self.config_generation,
+            },
+        );
+        encode_queue_snapshot(&mut out, &self.rx, self.rx_view.as_ref());
+        encode_queue_snapshot(&mut out, &self.tx, self.tx_view.as_ref());
+        snap_u32(&mut out, self.requests);
+        snap_u32(&mut out, self.responses);
+        snap_u32(&mut out, self.pending_rx.len() as u32);
         for packet in &self.pending_rx {
-            capacity += packet.len();
+            snap_u32(&mut out, packet.len() as u32);
+            out.extend_from_slice(packet);
         }
-        let mut io = StateIo::writer(capacity);
-        let encoded = (|| -> Result<(), StateError> {
-            write_section(&mut io, DEVICE_ID)?;
-            io.write_u32(self.status)?;
-            self.features.write_state(&mut io)?;
-            io.write_u32(self.feature_select)?;
-            io.write_u32(self.queue_select)?;
-            io.write_u32(self.interrupt_status)?;
-            io.write_u32(self.config_generation)?;
-            write_queue_state(&mut io, &self.rx)?;
-            write_queue_state(&mut io, &self.tx)?;
-            write_split_queue(&mut io, &self.rx_view)?;
-            write_split_queue(&mut io, &self.tx_view)?;
-            io.write_u32(self.requests)?;
-            io.write_u32(self.responses)?;
-            if self.pending_rx.len() > MAX_PENDING_RX {
-                return Err(StateError::LimitExceeded);
-            }
-            io.write_u32(self.pending_rx.len() as u32)?;
-            for packet in &self.pending_rx {
-                io.write_blob(packet, HEADER_SIZE + MAX_PAYLOAD)?;
-            }
-            Ok(())
-        })();
-        if encoded.is_err() {
-            return Vec::new();
-        }
-        io.finish()
+        out
     }
 
-    /// Restores the complete state produced by [`Self::snapshot_state`].
+    /// Restores the state produced by [`Self::snapshot_state`].
+    ///
+    /// Also accepts the legacy untagged packet blob. Rejects malformed or
+    /// truncated blobs without mutating `self`.
     pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
-        let mut io = StateIo::reader(bytes);
-        let parsed = (|| -> Result<_, StateError> {
-            read_section(&mut io, DEVICE_ID)?;
-            let status = io.read_u32()?;
-            validate_status(status)?;
-            let expected = u64::from(feature_hi::VERSION_1) << 32;
-            let features = DeviceFeatures::read_state(&mut io, expected)?;
-            let feature_select = io.read_u32()?;
-            validate_select(feature_select)?;
-            let queue_select = io.read_u32()?;
-            validate_select(queue_select)?;
-            let interrupt_status = io.read_u32()?;
-            validate_interrupt_status(interrupt_status)?;
-            let config_generation = io.read_u32()?;
-            let rx = read_queue_state(&mut io, QUEUE_NUM_MAX)?;
-            let tx = read_queue_state(&mut io, QUEUE_NUM_MAX)?;
-            let rx_view = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
-            let tx_view = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
-            validate_queue_state(&rx, &rx_view)?;
-            validate_queue_state(&tx, &tx_view)?;
-            let requests = io.read_u32()?;
-            let responses = io.read_u32()?;
-            let count = io.read_u32()? as usize;
-            if count > MAX_PENDING_RX {
-                return Err(StateError::LimitExceeded);
-            }
-            let mut pending = VecDeque::new();
-            for _ in 0..count {
-                pending.push_back(io.read_blob(HEADER_SIZE + MAX_PAYLOAD)?.to_vec());
-            }
-            io.ensure_end()?;
-            Ok((
-                status,
-                features,
-                feature_select,
-                queue_select,
-                interrupt_status,
-                config_generation,
-                rx,
-                tx,
-                rx_view,
-                tx_view,
-                requests,
-                responses,
-                pending,
-            ))
-        })();
-        let Ok((
-            status,
-            features,
-            feature_select,
-            queue_select,
-            interrupt_status,
-            config_generation,
-            rx,
-            tx,
-            rx_view,
-            tx_view,
-            requests,
-            responses,
-            pending,
-        )) = parsed
-        else {
+        if has_snapshot_header(bytes) {
+            let Some(restored) = decode_vsock_snapshot(bytes) else {
+                return false;
+            };
+            *self = restored;
+            return true;
+        }
+        let Some((requests, responses, pending_rx)) = restore_legacy_vsock(bytes) else {
             return false;
         };
-        self.status = status;
-        self.features = features;
-        self.feature_select = feature_select;
-        self.queue_select = queue_select;
-        self.interrupt_status = interrupt_status;
-        self.config_generation = config_generation;
-        self.rx = rx;
-        self.tx = tx;
-        self.rx_view = rx_view;
-        self.tx_view = tx_view;
         self.requests = requests;
         self.responses = responses;
-        self.pending_rx = pending;
+        self.pending_rx = pending_rx;
         true
     }
 
@@ -644,6 +578,81 @@ impl VirtioVsock {
         self.rx_view = Some(queue);
         delivered
     }
+}
+
+fn decode_vsock_snapshot(bytes: &[u8]) -> Option<VirtioVsock> {
+    let mut reader = SnapshotReader::new(bytes);
+    if !decode_snapshot_header(&mut reader, SNAPSHOT_KIND_VSOCK) {
+        return None;
+    }
+    let transport = decode_transport(&mut reader, FEATURE_OFFER)?;
+    let (rx, rx_view) = decode_queue_snapshot(&mut reader)?;
+    let (tx, tx_view) = decode_queue_snapshot(&mut reader)?;
+    let requests = reader.u32()?;
+    let responses = reader.u32()?;
+    let count = reader.u32()? as usize;
+    if count > MAX_PENDING_RX {
+        return None;
+    }
+    let mut pending_rx = VecDeque::new();
+    for _ in 0..count {
+        let len = reader.u32()? as usize;
+        if !(HEADER_SIZE..=HEADER_SIZE + MAX_PAYLOAD).contains(&len)
+            || pending_rx.try_reserve(1).is_err()
+        {
+            return None;
+        }
+        pending_rx.push_back(reader.take(len)?.to_vec());
+    }
+    if !reader.done() {
+        return None;
+    }
+    Some(VirtioVsock {
+        status: transport.status,
+        features: transport.features,
+        feature_select: transport.feature_select,
+        queue_select: transport.queue_select,
+        interrupt_status: transport.interrupt_status,
+        config_generation: transport.config_generation,
+        rx,
+        tx,
+        rx_view,
+        tx_view,
+        pending_rx,
+        requests,
+        responses,
+    })
+}
+
+fn restore_legacy_vsock(bytes: &[u8]) -> Option<(u32, u32, VecDeque<alloc::vec::Vec<u8>>)> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let requests = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    let responses = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let count = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    if count > MAX_PENDING_RX {
+        return None;
+    }
+    let mut cursor = 12usize;
+    let mut pending = VecDeque::new();
+    for _ in 0..count {
+        if cursor + 4 > bytes.len() {
+            return None;
+        }
+        let len = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().ok()?) as usize;
+        cursor += 4;
+        let end = cursor.checked_add(len)?;
+        if len > HEADER_SIZE + MAX_PAYLOAD || end > bytes.len() {
+            return None;
+        }
+        pending.push_back(bytes[cursor..end].to_vec());
+        cursor = end;
+    }
+    if cursor != bytes.len() {
+        return None;
+    }
+    Some((requests, responses, pending))
 }
 
 impl Default for VirtioVsock {

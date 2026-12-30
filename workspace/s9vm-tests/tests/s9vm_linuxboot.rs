@@ -38,11 +38,12 @@ mod linuxboot;
 
 use alloc::vec::Vec;
 
-use guestpt::{GuestPageTables, PtPerms, ENTRY_COUNT};
+use guestpt::{GuestPageTables, IdentityRange, PtPerms, ENTRY_COUNT};
 use linuxboot::{
-    align_up, page_table_budget, plan, LayoutError, LayoutRequest, BOOT_PARAMS_GPA,
-    BOOT_GDT_GPA, BOOT_PARAMS_SIZE, CMDLINE_GPA, CMDLINE_MAX, HIGH_LOAD_BASE, INITRD_ALIGN, LOW_IDENTITY_END,
-    LOW_MEMORY_END, PAGE_TABLES_GPA, STACK_GUARD_END, STACK_TOP,
+    align_up, page_table_budget, plan, ram_fill_ranges, LayoutError, LayoutRequest,
+    BOOT_PARAMS_GPA, BOOT_GDT_GPA, BOOT_PARAMS_SIZE, CMDLINE_GPA, CMDLINE_MAX, HIGH_LOAD_BASE,
+    INITRD_ALIGN, LOW_IDENTITY_END, LOW_MEMORY_END, PAGE_TABLES_GPA, STACK_GUARD_END, STACK_TOP,
+    VGA_HOLE_END,
 };
 use mmu::{TableMemory, PAGE_SIZE};
 
@@ -345,4 +346,110 @@ fn layout_constants_are_the_boot_protocol_contract() {
     assert_eq!(HIGH_LOAD_BASE, 0x10_0000);
     assert_eq!(LOW_MEMORY_END, 0x9_FC00);
     assert_eq!(INITRD_ALIGN, 2 * 1024 * 1024);
+}
+
+const RAM_BYTES: u64 = 128 * 1024 * 1024;
+
+#[test]
+fn ram_fill_with_empty_identity_excludes_the_vga_hole() {
+    let ranges = ram_fill_ranges(&[], RAM_BYTES);
+    assert_eq!(
+        ranges,
+        alloc::vec![
+            (0, LOW_IDENTITY_END),
+            (VGA_HOLE_END, RAM_BYTES - VGA_HOLE_END),
+        ]
+    );
+}
+
+#[test]
+fn ram_fill_complements_the_layout_identity_without_overlap() {
+    let layout = plan(&request(128)).unwrap();
+    let fill = ram_fill_ranges(&layout.identity, RAM_BYTES);
+    assert!(!fill.is_empty());
+    let mut all: Vec<(u64, u64)> = layout
+        .identity
+        .iter()
+        .map(|range| (range.start, range.end()))
+        .chain(fill.iter().map(|&(start, len)| (start, start + len)))
+        .collect();
+    all.extend([
+        (LOW_IDENTITY_END, VGA_HOLE_END),
+        // Reserved high gap between the kernel window and RAM top is filled.
+    ]);
+    for &(start, len) in &fill {
+        assert_eq!(start % PAGE_SIZE, 0, "start {start:#x} unaligned");
+        assert_eq!(len % PAGE_SIZE, 0, "len {len:#x} unaligned");
+        assert!(start + len <= RAM_BYTES, "range exceeds RAM");
+        for range in &layout.identity {
+            assert!(
+                start + len <= range.start || start >= range.end(),
+                "fill {start:#x}+{len:#x} overlaps identity {:?}",
+                range
+            );
+        }
+        assert!(start + len <= LOW_IDENTITY_END || start >= VGA_HOLE_END);
+    }
+    for pair in fill.windows(2) {
+        assert!(pair[0].0 + pair[0].1 <= pair[1].0, "fill ranges overlap");
+    }
+    // Default layout identity covers only low memory and the kernel window.
+    assert_eq!(
+        fill,
+        alloc::vec![
+            (VGA_HOLE_END, layout.kernel_base - VGA_HOLE_END),
+            (layout.kernel_end, RAM_BYTES - layout.kernel_end),
+        ]
+    );
+    all.sort_unstable();
+    let mut cursor = 0u64;
+    for (start, end) in all {
+        assert_eq!(start, cursor, "gap or overlap at {start:#x}");
+        cursor = end;
+    }
+    assert_eq!(cursor, RAM_BYTES);
+}
+
+#[test]
+fn ram_fill_handles_partial_overlap_and_alignment() {
+    let identity = [IdentityRange::new(
+        0x0008_0000,
+        0x0004_0000,
+        PtPerms::KERNEL_RWX,
+    )];
+    let ranges = ram_fill_ranges(&identity, RAM_BYTES);
+    assert_eq!(
+        ranges,
+        alloc::vec![(0, 0x0008_0000), (0x000C_0000, RAM_BYTES - 0x000C_0000)]
+    );
+    for &(start, len) in &ranges {
+        assert_eq!(start % PAGE_SIZE, 0);
+        assert_eq!(len % PAGE_SIZE, 0);
+    }
+}
+
+#[test]
+fn ram_fill_is_empty_when_ram_is_fully_covered() {
+    let identity = [IdentityRange::new(0, RAM_BYTES, PtPerms::KERNEL_RWX)];
+    assert!(ram_fill_ranges(&identity, RAM_BYTES).is_empty());
+}
+
+#[test]
+fn ram_fill_clips_identity_crossing_ram_top() {
+    let identity = [IdentityRange::new(
+        RAM_BYTES - 0x1_0000,
+        0x2_0000,
+        PtPerms::KERNEL_RWX,
+    )];
+    let ranges = ram_fill_ranges(&identity, RAM_BYTES);
+    assert_eq!(
+        ranges,
+        alloc::vec![
+            (0, LOW_IDENTITY_END),
+            (VGA_HOLE_END, RAM_BYTES - 0x1_0000 - VGA_HOLE_END),
+        ]
+    );
+    for &(start, len) in &ranges {
+        assert!(start + len <= RAM_BYTES);
+    }
 }

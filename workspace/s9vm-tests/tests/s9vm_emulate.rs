@@ -44,14 +44,14 @@ mod pit;
 mod rtc;
 #[path = "../../kernel/src/rtc_math.rs"]
 mod rtc_math;
-#[path = "../../kernel/src/s9vm/state.rs"]
-mod state;
 #[path = "../../kernel/src/s9vm/system.rs"]
 mod system;
 #[path = "../../kernel/src/s9vm/uart.rs"]
 mod uart;
 #[path = "../../kernel/src/s9vm/vga.rs"]
 mod vga;
+#[path = "../../kernel/src/s9vm/state.rs"]
+mod state;
 #[path = "../../kernel/src/s9vm/virtio.rs"]
 mod virtio;
 #[path = "../../kernel/src/s9vm/virtio_balloon.rs"]
@@ -168,6 +168,7 @@ struct TestGuest {
     default_ports: u32,
     default_mmios: u32,
     unknown_msrs: u32,
+    rflags: u64,
 }
 
 impl TestGuest {
@@ -185,6 +186,7 @@ impl TestGuest {
             default_ports: 0,
             default_mmios: 0,
             unknown_msrs: 0,
+            rflags: 0,
         }
     }
 }
@@ -244,6 +246,10 @@ impl GuestContext for TestGuest {
 
     fn note_unknown_msr(&mut self, _msr: u32) {
         self.unknown_msrs += 1;
+    }
+
+    fn rflags(&self) -> u64 {
+        self.rflags
     }
 }
 
@@ -2894,7 +2900,24 @@ fn device_state_snapshot_roundtrips() {
     devices.uart.push_input(b"uart-in");
     devices.uart.write(3, 0x83);
     devices.vga.write(0x3D4, 0x0C);
+    devices.vga.write(0x3C8, 1);
+    devices.vga.write(0x3C9, 0x3F);
+    devices.vga.write(0x3C9, 0x15);
+    devices.vga.write(0x3C9, 0x2A);
     devices.keyboard.push_scancode(0x1E);
+    assert!(devices.keyboard.push_mouse_state(5, -3, 0x01));
+    devices.vbe.xres = 640;
+    devices.vbe.yres = 480;
+    devices.vbe.bpp = 32;
+    devices.vbe.enable = 0x41;
+    assert!(devices.virtio_gpu.set_scanout_size(640, 480));
+    devices.virtio_gpu.raise_config_event(0x1);
+    devices
+        .virtio_keyboard
+        .push_event(1, 30, 1);
+    devices
+        .virtio_tablet
+        .push_event(3, 0, 1234);
     devices.fdc.load_image(&vec![0x5A; 512 * 9]);
     let _ = devices.fw_cfg.add_file("etc/roundtrip", b"fw-cfg-data");
     devices.ioapic.set_pin(2, 0x55, false);
@@ -2927,9 +2950,17 @@ fn device_state_snapshot_roundtrips() {
         u32::from(pci::msix_control::ENABLE)
     ));
     let snapshot = devices.snapshot_state();
+    assert_eq!(&snapshot[..8], b"S9DEVS4\0");
     let mut restored = Devices::new();
     assert!(restored.restore_state(&snapshot));
     assert_eq!(restored.snapshot_state(), snapshot);
+    assert_eq!(restored.vbe.xres, 640);
+    assert_eq!(restored.vga.palette_entry(1), [0xFF, 0x55, 0xAA]);
+    assert_eq!(restored.keyboard.mouse().pending_bytes(), 3);
+    assert_eq!(restored.virtio_gpu.scanout_size(), (640, 480));
+    assert_eq!(restored.virtio_gpu.events_read(), 1);
+    assert_eq!(restored.virtio_keyboard.pending_events(), 1);
+    assert_eq!(restored.virtio_tablet.pending_events(), 1);
     assert_eq!(restored.pci.enumerate().len(), 7);
     assert!(restored.pci.function(virtio_address).is_some());
     assert_eq!(
@@ -2946,91 +2977,154 @@ fn device_state_snapshot_roundtrips() {
     assert!(!restored.restore_state(&snapshot[..snapshot.len() - 1]));
 }
 
-#[test]
-fn devices_snapshot_preserves_virtio_transport_and_blk_status() {
-    let mut devices = Devices::new();
-    let mut memory = TestMemory::new();
-    enable_blk(&mut devices.blk, &mut memory);
-    enable_net(&mut devices.net, &mut memory);
-    assert!(devices.blk.ready());
-    assert!(devices.blk.features_ok());
-    assert!(devices.blk.queue_ready());
-    assert!(devices.net.ready());
-    assert!(devices.net.rx_ready());
-    assert_eq!(devices.net.driver_features(), 1u64 << 32);
-
-    let snapshot = devices.snapshot_state();
-    let mut restored = Devices::new();
-    assert!(restored.restore_state(&snapshot));
-    assert_eq!(restored.snapshot_state(), snapshot);
-    assert_eq!(restored.blk.status(), devices.blk.status());
-    assert_eq!(restored.blk.driver_features(), devices.blk.driver_features());
-    assert_eq!(
-        restored.blk.negotiated_features(),
-        devices.blk.negotiated_features()
-    );
-    assert_eq!(
-        restored.blk.interrupt_status(),
-        devices.blk.interrupt_status()
-    );
-    assert!(restored.blk.features_ok());
-    assert!(restored.blk.ready());
-    assert!(restored.blk.queue_ready());
-    assert_eq!(restored.net.status(), devices.net.status());
-    assert_eq!(restored.net.driver_features(), devices.net.driver_features());
-    assert_eq!(
-        restored.net.interrupt_status(),
-        devices.net.interrupt_status()
-    );
-    assert!(restored.net.ready());
-    assert!(restored.net.rx_ready());
-    assert!(restored.net.tx_ready());
-
-    // A forged slice or corrupted transport state is rejected.
-    assert!(!Devices::new().restore_state(&snapshot[..snapshot.len() - 1]));
-    let mut forged = snapshot.clone();
-    forged[8] ^= 0xFF;
-    assert!(!Devices::new().restore_state(&forged));
+/// Reads a little-endian u32 and advances `pos`.
+fn test_read_u32(bytes: &[u8], pos: &mut usize) -> u32 {
+    let value = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap());
+    *pos += 4;
+    value
 }
 
-fn enable_blk(device: &mut virtio_blk::VirtioBlk, memory: &mut TestMemory) {
-    device.write(virtio_blk::reg::DRIVER_FEATURES_SEL, 1, memory);
-    device.write(virtio_blk::reg::DRIVER_FEATURES, 1, memory);
-    device.write(virtio_blk::reg::QUEUE_SEL, 0, memory);
-    device.write(virtio_blk::reg::QUEUE_NUM, 8, memory);
-    device.write(virtio_blk::reg::QUEUE_DESC_LOW, 0x1000, memory);
-    device.write(virtio_blk::reg::QUEUE_AVAIL_LOW, 0x2000, memory);
-    device.write(virtio_blk::reg::QUEUE_USED_LOW, 0x3000, memory);
-    device.write(virtio_blk::reg::QUEUE_READY, 1, memory);
-    device.write(
-        virtio_blk::reg::STATUS,
-        virtio_blk::status::ACKNOWLEDGE
-            | virtio_blk::status::DRIVER
-            | virtio_blk::status::FEATURES_OK
-            | virtio_blk::status::DRIVER_OK,
-        memory,
-    );
+/// Reads a length-prefixed byte blob and advances `pos`.
+fn test_read_blob<'a>(bytes: &'a [u8], pos: &mut usize) -> &'a [u8] {
+    let len = test_read_u32(bytes, pos) as usize;
+    let slice = &bytes[*pos..*pos + len];
+    *pos += len;
+    slice
 }
 
-fn enable_net(device: &mut virtio_net::VirtioNet, memory: &mut TestMemory) {
-    device.write(virtio_net::reg::DRIVER_FEATURES_SEL, 1, memory);
-    device.write(virtio_net::reg::DRIVER_FEATURES, 1, memory);
-    for (select, desc, avail, used) in [(0u32, 0x1000u32, 0x2000u32, 0x3000u32), (1, 0x5000, 0x6000, 0x7000)] {
-        device.write(virtio_net::reg::QUEUE_SEL, select, memory);
-        device.write(virtio_net::reg::QUEUE_NUM, 8, memory);
-        device.write(virtio_net::reg::QUEUE_DESC_LOW, desc, memory);
-        device.write(virtio_net::reg::QUEUE_AVAIL_LOW, avail, memory);
-        device.write(virtio_net::reg::QUEUE_USED_LOW, used, memory);
-        device.write(virtio_net::reg::QUEUE_READY, 1, memory);
+/// Rewrites an S9DEVS4 snapshot as a legacy S9DEVS3 blob: inline disk/RNG/PFN
+/// fields and the first 14 slices, with the VGA and keyboard slices truncated
+/// to their legacy lengths.
+fn legacy_s9devs3_from_s9devs4(snapshot: &[u8]) -> Vec<u8> {
+    assert_eq!(&snapshot[..8], b"S9DEVS4\0");
+    let mut modern = 8usize;
+    let blk = test_read_blob(snapshot, &mut modern);
+    let rng = test_read_blob(snapshot, &mut modern);
+    let balloon = test_read_blob(snapshot, &mut modern);
+    let extra_count_pos = modern;
+    assert_eq!(test_read_u32(snapshot, &mut modern), 18);
+
+    // Block blob: header(6) + read_only(1) + transport(44) + queue(31) +
+    // completed(4) + last_status(1) + disk length + disk.
+    let read_only = blk[6];
+    let disk_len_at = 6 + 1 + 44 + 31 + 4 + 1;
+    let disk_len = u32::from_le_bytes(blk[disk_len_at..disk_len_at + 4].try_into().unwrap()) as usize;
+    let disk = &blk[disk_len_at + 4..disk_len_at + 4 + disk_len];
+
+    // RNG blob: header(6) + transport(44) + queue(31) + state(8) +
+    // completed(4) + bytes(8).
+    let rng_at = 6 + 44 + 31;
+    let rng_state = u64::from_le_bytes(rng[rng_at..rng_at + 8].try_into().unwrap());
+    let rng_completed = u32::from_le_bytes(rng[rng_at + 8..rng_at + 12].try_into().unwrap());
+    let rng_bytes = u64::from_le_bytes(rng[rng_at + 12..rng_at + 20].try_into().unwrap());
+
+    // Balloon blob: header(6) + transport(44) + two queues(62) +
+    // completed(4) + count(4) + PFNs.
+    let mut bp = 6 + 44 + 31 + 31 + 4;
+    let pfn_count = test_read_u32(balloon, &mut bp) as usize;
+    let mut pfns = Vec::with_capacity(pfn_count);
+    for _ in 0..pfn_count {
+        pfns.push(test_read_u32(balloon, &mut bp));
     }
-    device.write(
-        virtio_net::reg::STATUS,
-        virtio_net::status::ACKNOWLEDGE
-            | virtio_net::status::DRIVER
-            | virtio_net::status::FEATURES_OK
-            | virtio_net::status::DRIVER_OK,
-        memory,
-    );
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"S9DEVS3\0");
+    out.push(read_only);
+    out.extend_from_slice(&(disk.len() as u32).to_le_bytes());
+    out.extend_from_slice(disk);
+    out.extend_from_slice(&rng_state.to_le_bytes());
+    out.extend_from_slice(&rng_completed.to_le_bytes());
+    out.extend_from_slice(&rng_bytes.to_le_bytes());
+    out.extend_from_slice(&(pfns.len() as u32).to_le_bytes());
+    for pfn in pfns {
+        out.extend_from_slice(&pfn.to_le_bytes());
+    }
+    out.extend_from_slice(&14u32.to_le_bytes());
+    for index in 0..14 {
+        let slice = test_read_blob(snapshot, &mut modern);
+        let slice = if index == 8 && slice.len() > 96 {
+            &slice[..96]
+        } else if index == 9 && slice.len() > 57 {
+            &slice[..57]
+        } else {
+            slice
+        };
+        out.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+        out.extend_from_slice(slice);
+    }
+    let _ = extra_count_pos;
+    out
+}
+
+#[test]
+fn device_state_snapshot_restores_legacy_s9devs3() {
+    let mut devices = Devices::new();
+    devices.console.push_input(b"legacy");
+    devices.vga.write(0x3C8, 0);
+    devices.vga.write(0x3C9, 0x3F);
+    devices.vga.write(0x3C9, 0);
+    devices.vga.write(0x3C9, 0);
+    devices.keyboard.push_scancode(0x1E);
+    assert!(devices.keyboard.push_mouse_state(5, -3, 0x01));
+    devices.vbe.xres = 640;
+    assert!(devices.virtio_gpu.set_scanout_size(640, 480));
+    devices.virtio_gpu.raise_config_event(0xF);
+    devices.virtio_tablet.push_event(3, 0, 1234);
+    let modern = devices.snapshot_state();
+    let legacy = legacy_s9devs3_from_s9devs4(&modern);
+
+    let mut restored = Devices::new();
+    restored.vbe.xres = 999;
+    restored.virtio_gpu.raise_config_event(0xF);
+    restored.virtio_keyboard.push_event(1, 30, 1);
+    restored.virtio_tablet.push_event(3, 0, 9);
+    assert!(restored.restore_state(&legacy));
+    assert_eq!(restored.console.pending_input(), 6);
+    assert!(restored.keyboard.has_scancode());
+    assert!(!restored.keyboard.mouse().has_data());
+    assert_eq!(restored.vga.palette_entry(0), [0, 0, 0]);
+    assert_eq!(restored.vbe.xres, 0);
+    assert_eq!(restored.virtio_gpu.events_read(), 0);
+    assert_eq!(restored.virtio_keyboard.pending_events(), 0);
+    assert_eq!(restored.virtio_tablet.pending_events(), 0);
+    assert_eq!(&restored.snapshot_state()[..8], b"S9DEVS4\0");
+}
+
+#[test]
+fn device_state_snapshot_rejects_forged_headers_without_panic() {
+    let mut devices = Devices::new();
+    let snapshot = devices.snapshot_state();
+    assert_eq!(&snapshot[..8], b"S9DEVS4\0");
+    assert!(!devices.restore_state(&[]));
+    assert!(!devices.restore_state(&snapshot[..snapshot.len() - 1]));
+    let mut bad_magic = snapshot.clone();
+    bad_magic[0] = b'X';
+    assert!(!devices.restore_state(&bad_magic));
+    let mut bad_blob_len = snapshot.clone();
+    bad_blob_len[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(!devices.restore_state(&bad_blob_len));
+
+    let mut cursor = 8usize;
+    let mut blob_ranges = Vec::new();
+    for _ in 0..3 {
+        let start = cursor;
+        let _ = test_read_blob(&snapshot, &mut cursor);
+        blob_ranges.push((start, cursor));
+    }
+    let extra_count = test_read_u32(&snapshot, &mut cursor) as usize;
+    assert_eq!(extra_count, 18);
+    let mut bad_extra_count = snapshot.clone();
+    bad_extra_count[cursor - 4..cursor].copy_from_slice(&19u32.to_le_bytes());
+    assert!(!devices.restore_state(&bad_extra_count));
+    let first_slice_len = cursor;
+    let mut bad_slice_len = snapshot.clone();
+    bad_slice_len[first_slice_len..first_slice_len + 4]
+        .copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(!devices.restore_state(&bad_slice_len));
+    let mut bad_blob_magic = snapshot.clone();
+    let blk_start = blob_ranges[0].0 + 4;
+    bad_blob_magic[blk_start] = b'X';
+    assert!(!devices.restore_state(&bad_blob_magic));
 }
 
 /// Emulated guest MMIO write of 1, 2 or 4 bytes to a PCI BAR.
@@ -3500,12 +3594,428 @@ fn pc_profile_unknown_mmio_reads_all_ones() {
     assert_eq!(guest.rip, rip + 7);
     assert_eq!(guest.default_mmios, 1);
 }
+fn enable_vga_chain4(devices: &mut Devices) {
+    devices.vga.write(0x3C4, 4);
+    devices.vga.write(0x3C5, 0x0E);
+    // Mode 13h doubleword addressing (CR14 bit 6), as programmed by the BIOS.
+    devices.vga.write(0x3D4, 0x14);
+    devices.vga.write(0x3D5, 0x40);
+}
+
+#[test]
+fn ept_vga_aperture_serves_mov_write_and_read_byte_lanes() {
+    let mut memory = machine();
+    let mut devices = Devices::new();
+    enable_vga_chain4(&mut devices);
+    let mut apic = apic::LocalApic::new(0);
+    let base = emulate::VGA_APERTURE_BASE;
+
+    // mov [rsi], al
+    let rip = load_code(&mut memory, &[0x88, 0x06]);
+    let mut guest = TestGuest::new(rip);
+    guest.paging = false;
+    guest.regs[0] = 0x5A;
+    guest.regs[6] = base + 0x123;
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b010,
+            base + 0x123,
+        )
+        .expect("vga byte write"));
+    }
+    assert_eq!(guest.rip, rip + 2);
+    assert_eq!(devices.vga.linear_byte(0x123), 0x5A);
+
+    // mov [rsi], eax splits into four little-endian byte lanes.
+    let rip = load_code(&mut memory, &[0x89, 0x06]);
+    guest.rip = rip;
+    guest.regs[0] = 0x1122_3344;
+    guest.regs[6] = base + 0x200;
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b010,
+            base + 0x200,
+        )
+        .expect("vga dword write"));
+    }
+    assert_eq!(
+        [
+            devices.vga.linear_byte(0x200),
+            devices.vga.linear_byte(0x201),
+            devices.vga.linear_byte(0x202),
+            devices.vga.linear_byte(0x203),
+        ],
+        [0x44, 0x33, 0x22, 0x11]
+    );
+
+    // mov eax, [rsi] reads the same little-endian lanes and zero-extends.
+    let rip = load_code(&mut memory, &[0x8B, 0x06]);
+    guest.rip = rip;
+    guest.regs[0] = 0xFFFF_FFFF_FFFF_FFFF;
+    guest.regs[6] = base + 0x200;
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b001,
+            base + 0x200,
+        )
+        .expect("vga dword read"));
+    }
+    assert_eq!(guest.regs[0], 0x1122_3344);
+    assert_eq!(guest.rip, rip + 2);
+}
+
+#[test]
+fn ept_vga_rep_stosb_writes_and_respects_budget() {
+    let mut memory = machine();
+    let mut devices = Devices::new();
+    enable_vga_chain4(&mut devices);
+    let mut apic = apic::LocalApic::new(0);
+    let base = emulate::VGA_APERTURE_BASE;
+    let rip = load_code(&mut memory, &[0xF3, 0xAA]);
+    let mut guest = TestGuest::new(rip);
+    guest.paging = false;
+    guest.regs[0] = 0x41;
+    guest.regs[1] = 4;
+    guest.regs[7] = base + 0x100;
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b010,
+            base + 0x100,
+        )
+        .expect("rep stosb"));
+    }
+    assert_eq!(guest.rip, rip + 2);
+    assert_eq!(guest.regs[1], 0);
+    assert_eq!(guest.regs[7], base + 0x104);
+    for offset in 0x100..0x104 {
+        assert_eq!(devices.vga.linear_byte(offset), 0x41);
+    }
+
+    // Budget exhaustion leaves RIP on the instruction for the next exit.
+    let count = emulate::MAX_STRING_ITERATIONS + 5;
+    guest.rip = rip;
+    guest.regs[1] = count;
+    guest.regs[7] = base + 0x400;
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b010,
+            base + 0x400,
+        )
+        .expect("rep stosb budget"));
+    }
+    assert_eq!(guest.rip, rip);
+    assert_eq!(guest.regs[1], 5);
+    assert_eq!(guest.regs[7], base + 0x400 + emulate::MAX_STRING_ITERATIONS);
+    let remainder_address = guest.regs[7];
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b010,
+            remainder_address,
+        )
+        .expect("rep stosb remainder"));
+    }
+    assert_eq!(guest.rip, rip + 2);
+    assert_eq!(guest.regs[1], 0);
+    assert_eq!(devices.vga.linear_byte(0x400), 0x41);
+    assert_eq!(
+        devices.vga.linear_byte(0x400 + (count - 1) as u32),
+        0x41
+    );
+}
+
+#[test]
+fn ept_vga_rep_stosb_honours_direction_flag() {
+    let mut memory = machine();
+    let mut devices = Devices::new();
+    enable_vga_chain4(&mut devices);
+    let mut apic = apic::LocalApic::new(0);
+    let base = emulate::VGA_APERTURE_BASE;
+    let rip = load_code(&mut memory, &[0xF3, 0xAA]);
+    let mut guest = TestGuest::new(rip);
+    guest.paging = false;
+    guest.rflags = 1 << 10;
+    guest.regs[0] = 0x33;
+    guest.regs[1] = 2;
+    guest.regs[7] = base + 0x300;
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b010,
+            base + 0x300,
+        )
+        .expect("rep stosb down"));
+    }
+    assert_eq!(guest.rip, rip + 2);
+    assert_eq!(guest.regs[7], base + 0x2FE);
+    assert_eq!(devices.vga.linear_byte(0x300), 0x33);
+    assert_eq!(devices.vga.linear_byte(0x2FF), 0x33);
+}
+
+#[test]
+fn ept_vga_rep_movsb_copies_both_directions() {
+    let mut memory = machine();
+    let mut devices = Devices::new();
+    enable_vga_chain4(&mut devices);
+    let mut apic = apic::LocalApic::new(0);
+    let base = emulate::VGA_APERTURE_BASE;
+    for i in 0..4u32 {
+        devices.vga.write_linear_byte(0x300 + i, 0xA0 + i as u8);
+    }
+    let rip = load_code(&mut memory, &[0xF3, 0xA4]);
+    let mut guest = TestGuest::new(rip);
+    guest.paging = false;
+    guest.regs[1] = 4;
+    guest.regs[6] = base + 0x300;
+    guest.regs[7] = DATA_PAGE;
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b001,
+            base + 0x300,
+        )
+        .expect("rep movsb from vga"));
+    }
+    assert_eq!(guest.rip, rip + 2);
+    assert_eq!(guest.regs[6], base + 0x304);
+    assert_eq!(guest.regs[7], DATA_PAGE + 4);
+    assert_eq!(guest.regs[1], 0);
+    assert_eq!(
+        &memory.bytes[DATA_PAGE as usize..DATA_PAGE as usize + 4],
+        &[0xA0, 0xA1, 0xA2, 0xA3]
+    );
+
+    device_write_guest(&mut memory, DATA_PAGE + 0x10, &[0x50, 0x51, 0x52, 0x53]);
+    guest.rip = rip;
+    guest.regs[1] = 4;
+    guest.regs[6] = DATA_PAGE + 0x10;
+    guest.regs[7] = base + 0x500;
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b010,
+            base + 0x500,
+        )
+        .expect("rep movsb to vga"));
+    }
+    assert_eq!(guest.rip, rip + 2);
+    assert_eq!(guest.regs[1], 0);
+    for i in 0..4u32 {
+        assert_eq!(devices.vga.linear_byte(0x500 + i), 0x50 + i as u8);
+    }
+}
+
+#[test]
+fn ept_vga_rep_stosb_address_size_override_zero_extends_counters() {
+    let mut memory = machine();
+    let mut devices = Devices::new();
+    enable_vga_chain4(&mut devices);
+    let mut apic = apic::LocalApic::new(0);
+    let base = emulate::VGA_APERTURE_BASE;
+    let rip = load_code(&mut memory, &[0x67, 0xF3, 0xAA]);
+    let mut guest = TestGuest::new(rip);
+    guest.paging = false;
+    guest.regs[0] = 0x77;
+    guest.regs[1] = 0x1_0000_0003;
+    guest.regs[7] = 0x1_0000_0000 | (base + 0x600);
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b010,
+            base + 0x600,
+        )
+        .expect("rep stosb 32-bit"));
+    }
+    assert_eq!(guest.rip, rip + 3);
+    assert_eq!(guest.regs[1], 0);
+    assert_eq!(guest.regs[7], base + 0x603);
+    assert_eq!(devices.vga.linear_byte(0x600), 0x77);
+    assert_eq!(devices.vga.linear_byte(0x602), 0x77);
+    assert_eq!(devices.vga.linear_byte(0x603), 0);
+}
+
+#[test]
+fn ept_string_outside_vga_is_not_consumed() {
+    let mut memory = machine();
+    let mut devices = Devices::new();
+    enable_vga_chain4(&mut devices);
+    let mut apic = apic::LocalApic::new(0);
+    let rip = load_code(&mut memory, &[0xF3, 0xAA]);
+    let mut guest = TestGuest::new(rip);
+    guest.paging = false;
+    guest.regs[0] = 0x11;
+    guest.regs[1] = 1;
+    guest.regs[7] = DATA_PAGE;
+    let mut memory_view = view(&mut memory, &guest);
+    assert!(!handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut memory_view,
+        &mut guest,
+        ExitClass::EptViolation,
+        0b010,
+        DATA_PAGE,
+    )
+    .expect("outside vga"));
+    assert_eq!(guest.rip, rip);
+    assert_eq!(guest.regs[1], 1);
+}
+
+fn device_write_guest(memory: &mut TestMemory, gpa: u64, bytes: &[u8]) {
+    let start = gpa as usize;
+    memory.bytes[start..start + bytes.len()].copy_from_slice(bytes);
+}
+
+#[test]
+fn devices_snapshot_preserves_virtio_transport_and_blk_status() {
+    let mut devices = Devices::new();
+    let mut memory = TestMemory::new();
+    enable_blk(&mut devices.blk, &mut memory);
+    enable_net(&mut devices.net, &mut memory);
+    assert!(devices.blk.ready());
+    assert!(devices.blk.features_ok());
+    assert!(devices.blk.queue_ready());
+    assert!(devices.net.ready());
+    assert!(devices.net.rx_ready());
+    assert_eq!(devices.net.driver_features(), 1u64 << 32);
+
+    let snapshot = devices.snapshot_state();
+    let mut restored = Devices::new();
+    assert!(restored.restore_state(&snapshot));
+    assert_eq!(restored.snapshot_state(), snapshot);
+    assert_eq!(restored.blk.status(), devices.blk.status());
+    assert_eq!(restored.blk.driver_features(), devices.blk.driver_features());
+    assert_eq!(
+        restored.blk.negotiated_features(),
+        devices.blk.negotiated_features()
+    );
+    assert_eq!(
+        restored.blk.interrupt_status(),
+        devices.blk.interrupt_status()
+    );
+    assert!(restored.blk.features_ok());
+    assert!(restored.blk.ready());
+    assert!(restored.blk.queue_ready());
+    assert_eq!(restored.net.status(), devices.net.status());
+    assert_eq!(restored.net.driver_features(), devices.net.driver_features());
+    assert_eq!(
+        restored.net.interrupt_status(),
+        devices.net.interrupt_status()
+    );
+    assert!(restored.net.ready());
+    assert!(restored.net.rx_ready());
+    assert!(restored.net.tx_ready());
+
+    // A forged slice or corrupted transport state is rejected.
+    assert!(!Devices::new().restore_state(&snapshot[..snapshot.len() - 1]));
+    let mut forged = snapshot.clone();
+    forged[12] ^= 0xFF;
+    assert!(!Devices::new().restore_state(&forged));
+}
+
+fn enable_blk(device: &mut virtio_blk::VirtioBlk, memory: &mut TestMemory) {
+    device.write(virtio_blk::reg::DRIVER_FEATURES_SEL, 1, memory);
+    device.write(virtio_blk::reg::DRIVER_FEATURES, 1, memory);
+    device.write(virtio_blk::reg::QUEUE_SEL, 0, memory);
+    device.write(virtio_blk::reg::QUEUE_NUM, 8, memory);
+    device.write(virtio_blk::reg::QUEUE_DESC_LOW, 0x1000, memory);
+    device.write(virtio_blk::reg::QUEUE_AVAIL_LOW, 0x2000, memory);
+    device.write(virtio_blk::reg::QUEUE_USED_LOW, 0x3000, memory);
+    device.write(virtio_blk::reg::QUEUE_READY, 1, memory);
+    device.write(
+        virtio_blk::reg::STATUS,
+        virtio_blk::status::ACKNOWLEDGE
+            | virtio_blk::status::DRIVER
+            | virtio_blk::status::FEATURES_OK
+            | virtio_blk::status::DRIVER_OK,
+        memory,
+    );
+}
+
+fn enable_net(device: &mut virtio_net::VirtioNet, memory: &mut TestMemory) {
+    device.write(virtio_net::reg::DRIVER_FEATURES_SEL, 1, memory);
+    device.write(virtio_net::reg::DRIVER_FEATURES, 1, memory);
+    for (select, desc, avail, used) in [(0u32, 0x1000u32, 0x2000u32, 0x3000u32), (1, 0x5000, 0x6000, 0x7000)] {
+        device.write(virtio_net::reg::QUEUE_SEL, select, memory);
+        device.write(virtio_net::reg::QUEUE_NUM, 8, memory);
+        device.write(virtio_net::reg::QUEUE_DESC_LOW, desc, memory);
+        device.write(virtio_net::reg::QUEUE_AVAIL_LOW, avail, memory);
+        device.write(virtio_net::reg::QUEUE_USED_LOW, used, memory);
+        device.write(virtio_net::reg::QUEUE_READY, 1, memory);
+    }
+    device.write(
+        virtio_net::reg::STATUS,
+        virtio_net::status::ACKNOWLEDGE
+            | virtio_net::status::DRIVER
+            | virtio_net::status::FEATURES_OK
+            | virtio_net::status::DRIVER_OK,
+        memory,
+    );
+}
 
 fn last_slice_layout(snapshot: &[u8]) -> (usize, usize) {
-    let disk_len = u32::from_le_bytes(snapshot[8..12].try_into().unwrap()) as usize;
-    let mut cursor = 12 + disk_len;
+    let mut cursor = 8usize;
+    for _ in 0..3 {
+        let len = u32::from_le_bytes(snapshot[cursor..cursor + 4].try_into().unwrap()) as usize;
+        cursor += 4 + len;
+    }
     let count = u32::from_le_bytes(snapshot[cursor..cursor + 4].try_into().unwrap()) as usize;
-    assert_eq!(count, 17);
+    assert_eq!(count, 18);
     cursor += 4;
     for _ in 0..count - 1 {
         let len = u32::from_le_bytes(snapshot[cursor..cursor + 4].try_into().unwrap()) as usize;

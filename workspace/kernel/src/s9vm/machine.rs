@@ -235,7 +235,9 @@ fn host_invariant_tsc() -> bool {
 impl Machine {
     /// Creates the machine of a world.
     pub fn new() -> Self {
-        Self::with_devices(Devices::new())
+        let mut devices = Devices::new();
+        devices.add_display_pci();
+        Self::with_devices(devices)
     }
 
     /// Creates the machine of a legacy PC: no PCI virtio functions.
@@ -484,6 +486,14 @@ impl Machine {
         devices.vsock.service_rx(&mut view);
         devices.net.service_rx(&mut view);
         devices.net.service_tx(&mut view);
+        // Phase 4 display/input queues (phase 2-3 BIOS guests use VBE and the
+        // 8042 PS/2 mouse instead; Windows/UEFI/OVMF are out of v1 scope).
+        devices.virtio_gpu.service_control(&mut view);
+        devices.virtio_gpu.service_cursor(&mut view);
+        devices.virtio_keyboard.service_events(&mut view);
+        devices.virtio_keyboard.service_status(&mut view);
+        devices.virtio_tablet.service_events(&mut view);
+        devices.virtio_tablet.service_status(&mut view);
     }
 
     /// Routes the device interrupt lines to the local APICs.

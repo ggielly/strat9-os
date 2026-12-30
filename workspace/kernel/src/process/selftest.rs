@@ -225,6 +225,9 @@ extern "C" fn selftest_orchestrator() -> ! {
     crate::process::errno_test::create_errno_test_task();
     let _ = wait_task_exit("errno-test", 3_000 * TICK_SCALE);
 
+    crate::process::workqueue_test::create_workqueue_test_task();
+    let _ = wait_task_exit("workqueue-test", 3_000 * TICK_SCALE);
+
     //  Pure logic behind the shell tool and utility commands: the argument
     //  parsers, the grep line splitter, the NTP reply validator, the
     //  environment grammar and the shared output formatters.

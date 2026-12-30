@@ -713,16 +713,12 @@ fn check_corruption<T: Restorable>(name: &str, bytes: &[u8], mut fresh: impl FnM
     let mut target = fresh();
     assert!(!target.restore(&wrong_id), "{name}: wrong id accepted");
     let mut future = bytes.to_vec();
-    future[4..6].copy_from_slice(&2u16.to_le_bytes());
-    future[6..8].copy_from_slice(&2u16.to_le_bytes());
+    future[5] = 2;
     let mut target = fresh();
     assert!(!target.restore(&future), "{name}: future version accepted");
-    let mut flags = bytes.to_vec();
-    flags[8..12].copy_from_slice(&1u32.to_le_bytes());
-    let mut target = fresh();
-    assert!(!target.restore(&flags), "{name}: nonzero flags accepted");
+    let status_offset = if name == "blk" { 7 } else { 6 };
     let mut bad_status = bytes.to_vec();
-    bad_status[12..16].copy_from_slice(&4u32.to_le_bytes());
+    bad_status[status_offset..status_offset + 4].copy_from_slice(&4u32.to_le_bytes());
     let mut target = fresh();
     assert!(!target.restore(&bad_status), "{name}: DRIVER_OK without FEATURES_OK accepted");
     // Every single-byte corruption must fail without panicking.
@@ -793,19 +789,19 @@ fn rejects_queue_mismatch<T: Restorable>(
 #[test]
 fn queue_registers_and_views_must_agree_on_restore() {
     let (_, blk) = blk_source();
-    rejects_queue_mismatch("blk", &blk, &[83, 84, 94], || {
+    rejects_queue_mismatch("blk", &blk, &[51, 53, 61, 69, 78, 80], || {
         VirtioBlk::new(16 * SECTOR_SIZE)
     });
     let (_, rng) = rng_source();
-    rejects_queue_mismatch("rng", &rng, &[82, 83, 93], VirtioRng::new);
+    rejects_queue_mismatch("rng", &rng, &[50, 52, 60, 68, 77, 79], VirtioRng::new);
     let (_, balloon) = balloon_source();
-    rejects_queue_mismatch("balloon", &balloon, &[82, 109, 110, 120, 141, 151], VirtioBalloon::new);
+    rejects_queue_mismatch("balloon", &balloon, &[50, 52, 60, 68, 77, 79], VirtioBalloon::new);
     let (_, console) = console_source();
-    rejects_queue_mismatch("console", &console, &[82, 109, 110, 120, 141, 151], VirtioConsole::new);
+    rejects_queue_mismatch("console", &console, &[50, 52, 60, 68, 77, 79], VirtioConsole::new);
     let (_, net) = net_source();
-    rejects_queue_mismatch("net", &net, &[82, 109, 110, 120, 141, 151], VirtioNet::new);
+    rejects_queue_mismatch("net", &net, &[50, 52, 60, 68, 77, 79], VirtioNet::new);
     let (_, vsock) = vsock_source();
-    rejects_queue_mismatch("vsock", &vsock, &[82, 109, 110, 120, 141, 151], VirtioVsock::new);
+    rejects_queue_mismatch("vsock", &vsock, &[50, 52, 60, 68, 77, 79], VirtioVsock::new);
 }
 
 #[test]

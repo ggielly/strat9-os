@@ -105,9 +105,9 @@ pub fn seabios_image() -> &'static [u8] {
     include_bytes!("../../../assets/firmware/seabios-1.17.0.bin")
 }
 
-/// SeaVGABIOS standard-VGA option ROM shipped with SeaBIOS 1.17.0.
+/// SeaVGABIOS Bochs DISPI (VBE) option ROM built from SeaBIOS 1.17.0.
 pub fn seabios_vga_rom() -> &'static [u8] {
-    include_bytes!("../../../assets/firmware/seabios-vgabios-stdvga-1.17.0.bin")
+    include_bytes!("../../../assets/firmware/seabios-vgabios-bochs-1.17.0.bin")
 }
 
 /// Why a firmware image was rejected.

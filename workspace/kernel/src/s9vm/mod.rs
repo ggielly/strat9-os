@@ -29,6 +29,13 @@
 //! injection), **the policy silo** (to come) will decide the life cycle
 //! of machines, device model, and interrupt routing.
 //!
+//! # Graphical console scope
+//!
+//! v1 targets x86 16/32-bit BIOS guests (text mode, then VBE Bochs DISPI and
+//! a PS/2 mouse on the 8042; virtio-gpu/input serve Linux guests in phase 4).
+//! Windows, UEFI and OVMF are out of scope for v1. Phase 0 (boot/HLT and the
+//! legacy VGA 16-bit fix) lives on another branch.
+//!
 //! # Layout
 //!
 //! | Module | Content | Host-testable |
@@ -69,9 +76,14 @@ pub mod clock;
 pub mod control;
 pub mod cpuid;
 pub mod decode;
+pub mod display;
 pub mod dma;
 pub mod dosboot;
 pub mod emulate;
+// Display/input device models live inside `emulate` so standalone host
+// harnesses that include `emulate.rs` with `#[path]` compile unchanged; the
+// public paths remain `s9vm::vbe`, `s9vm::virtio_gpu`, `s9vm::virtio_input`.
+pub use emulate::{vbe, virtio_gpu, virtio_input};
 pub mod exit;
 pub mod exitqueue;
 pub mod fdc;
@@ -87,9 +99,13 @@ pub mod image;
 pub mod ioapic;
 pub mod iommu;
 pub mod keyboard;
+// `mouse` is declared inside `keyboard` (and re-exported here) so standalone
+// keyboard harnesses compile without extra module declarations.
+pub use keyboard::mouse;
 pub mod keyfeed;
 pub mod launch;
 pub mod linuxboot;
+pub mod linuxload;
 pub mod machine;
 pub mod memmap;
 pub mod migrate;

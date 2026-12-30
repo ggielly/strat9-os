@@ -30,15 +30,13 @@
 //! The model keeps the set of ballooned PFNs so repeated inflate/deflate
 //! requests are idempotent and can be inspected by the kernel/tests through
 //! [`VirtioBalloon::is_ballooned`] and [`VirtioBalloon::ballooned_pages`].
-use alloc::collections::BTreeSet;
-use alloc::vec::Vec;
+use alloc::{collections::BTreeSet, vec::Vec};
 
-use super::state::{read_section, write_section, StateError, StateIo};
 use super::virtio::{
-    apply_status, read_queue_state, read_split_queue, validate_interrupt_status, validate_queue_state,
-    validate_select,
-    validate_status, write_queue_state, write_split_queue, DeviceFeatures, QueueBudget,
-    QueueMemory, QueueNotify, QueueState, SplitQueue, MAX_HEADS_PER_NOTIFY,
+    apply_status, decode_queue_snapshot, decode_snapshot_header, decode_transport,
+    encode_queue_snapshot, encode_snapshot_header, encode_transport, snap_u32, DeviceFeatures,
+    QueueBudget, QueueMemory, QueueNotify, QueueState, SnapshotReader, SplitQueue, TransportState,
+    MAX_HEADS_PER_NOTIFY, SNAPSHOT_KIND_BALLOON,
 };
 
 /// Transport signature.
@@ -51,6 +49,8 @@ pub const DEVICE_ID: u32 = 5;
 pub const VENDOR_ID: u32 = 0x5354;
 /// Maximum queue size supported by the transport.
 pub const QUEUE_NUM_MAX: u16 = 256;
+/// Feature offer advertised by this device.
+const FEATURE_OFFER: u64 = (feature_hi::VERSION_1 as u64) << 32;
 /// Inflate queue index.
 pub const QUEUE_INFLATE: u32 = 0;
 /// Deflate queue index.
@@ -169,125 +169,59 @@ impl VirtioBalloon {
         self.ballooned.iter().copied().collect()
     }
 
-    /// Serialises the complete transport and balloon state.
-    pub fn snapshot_state(&self) -> Vec<u8> {
-        let mut io = StateIo::writer(128 + self.ballooned.len() * 4);
-        let encoded = (|| -> Result<(), StateError> {
-            write_section(&mut io, DEVICE_ID)?;
-            io.write_u32(self.status)?;
-            self.features.write_state(&mut io)?;
-            io.write_u32(self.feature_select)?;
-            io.write_u32(self.queue_select)?;
-            io.write_u32(self.interrupt_status)?;
-            io.write_u32(self.config_generation)?;
-            write_queue_state(&mut io, &self.inflate)?;
-            write_queue_state(&mut io, &self.deflate)?;
-            write_split_queue(&mut io, &self.inflate_view)?;
-            write_split_queue(&mut io, &self.deflate_view)?;
-            io.write_u32(self.completed)?;
-            if self.ballooned.len() > MAX_BALLOONED_PFNS {
-                return Err(StateError::LimitExceeded);
-            }
-            io.write_u32(self.ballooned.len() as u32)?;
-            for pfn in &self.ballooned {
-                io.write_u32(*pfn)?;
-            }
-            Ok(())
-        })();
-        if encoded.is_err() {
-            return Vec::new();
+    /// Replaces the ballooned page set from a snapshot.
+    pub fn restore_ballooned(&mut self, pfns: &[u32]) {
+        self.ballooned.clear();
+        for pfn in pfns.iter().take(MAX_BALLOONED_PFNS) {
+            self.ballooned.insert(*pfn);
         }
-        io.finish()
-    }
-
-    /// Restores the complete state produced by [`Self::snapshot_state`].
-    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
-        let mut io = StateIo::reader(bytes);
-        let parsed = (|| -> Result<_, StateError> {
-            read_section(&mut io, DEVICE_ID)?;
-            let status = io.read_u32()?;
-            validate_status(status)?;
-            let expected = u64::from(feature_hi::VERSION_1) << 32;
-            let features = DeviceFeatures::read_state(&mut io, expected)?;
-            let feature_select = io.read_u32()?;
-            validate_select(feature_select)?;
-            let queue_select = io.read_u32()?;
-            validate_select(queue_select)?;
-            let interrupt_status = io.read_u32()?;
-            validate_interrupt_status(interrupt_status)?;
-            let config_generation = io.read_u32()?;
-            let inflate = read_queue_state(&mut io, QUEUE_NUM_MAX)?;
-            let deflate = read_queue_state(&mut io, QUEUE_NUM_MAX)?;
-            let inflate_view = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
-            let deflate_view = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
-            validate_queue_state(&inflate, &inflate_view)?;
-            validate_queue_state(&deflate, &deflate_view)?;
-            let completed = io.read_u32()?;
-            let count = io.read_u32()? as usize;
-            if count > MAX_BALLOONED_PFNS {
-                return Err(StateError::LimitExceeded);
-            }
-            let mut ballooned = BTreeSet::new();
-            let mut previous = None;
-            for _ in 0..count {
-                let pfn = io.read_u32()?;
-                if previous.is_some_and(|value| value >= pfn) {
-                    return Err(StateError::InvalidValue);
-                }
-                previous = Some(pfn);
-                ballooned.insert(pfn);
-            }
-            io.ensure_end()?;
-            Ok((
-                status,
-                features,
-                feature_select,
-                queue_select,
-                interrupt_status,
-                config_generation,
-                inflate,
-                deflate,
-                inflate_view,
-                deflate_view,
-                completed,
-                ballooned,
-            ))
-        })();
-        let Ok((
-            status,
-            features,
-            feature_select,
-            queue_select,
-            interrupt_status,
-            config_generation,
-            inflate,
-            deflate,
-            inflate_view,
-            deflate_view,
-            completed,
-            ballooned,
-        )) = parsed
-        else {
-            return false;
-        };
-        self.status = status;
-        self.features = features;
-        self.feature_select = feature_select;
-        self.queue_select = queue_select;
-        self.interrupt_status = interrupt_status;
-        self.config_generation = config_generation;
-        self.inflate = inflate;
-        self.deflate = deflate;
-        self.inflate_view = inflate_view;
-        self.deflate_view = deflate_view;
-        self.completed = completed;
-        self.ballooned = ballooned;
-        true
+        self.config_generation = self.config_generation.wrapping_add(1);
     }
 
     /// True if `pfn` is currently held by the balloon.
     pub fn is_ballooned(&self, pfn: u32) -> bool {
         self.ballooned.contains(&pfn)
+    }
+
+    /// Serialises transport/queue state, ballooned PFNs and the counter.
+    ///
+    /// Layout (little-endian): `S9DV` header, transport/feature block, inflate
+    /// and deflate `QueueState`s with split-queue cursors, completed counter,
+    /// PFN count and sorted PFNs.
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_snapshot_header(&mut out, SNAPSHOT_KIND_BALLOON);
+        encode_transport(
+            &mut out,
+            &TransportState {
+                status: self.status,
+                features: self.features,
+                feature_select: self.feature_select,
+                queue_select: self.queue_select,
+                interrupt_status: self.interrupt_status,
+                config_generation: self.config_generation,
+            },
+        );
+        encode_queue_snapshot(&mut out, &self.inflate, self.inflate_view.as_ref());
+        encode_queue_snapshot(&mut out, &self.deflate, self.deflate_view.as_ref());
+        snap_u32(&mut out, self.completed);
+        snap_u32(&mut out, self.ballooned.len() as u32);
+        for pfn in &self.ballooned {
+            out.extend_from_slice(&pfn.to_le_bytes());
+        }
+        out
+    }
+
+    /// Restores the state produced by [`Self::snapshot_state`].
+    ///
+    /// Rejects malformed, truncated or non-canonical blobs without mutating
+    /// `self`.
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        let Some(restored) = decode_balloon_snapshot(bytes) else {
+            return false;
+        };
+        *self = restored;
+        true
     }
 
     /// Number of completed inflate/deflate requests (diagnostics).
@@ -528,6 +462,48 @@ impl VirtioBalloon {
         }
         total
     }
+}
+
+fn decode_balloon_snapshot(bytes: &[u8]) -> Option<VirtioBalloon> {
+    let mut reader = SnapshotReader::new(bytes);
+    if !decode_snapshot_header(&mut reader, SNAPSHOT_KIND_BALLOON) {
+        return None;
+    }
+    let transport = decode_transport(&mut reader, FEATURE_OFFER)?;
+    let (inflate, inflate_view) = decode_queue_snapshot(&mut reader)?;
+    let (deflate, deflate_view) = decode_queue_snapshot(&mut reader)?;
+    let completed = reader.u32()?;
+    let count = reader.u32()? as usize;
+    if count > MAX_BALLOONED_PFNS {
+        return None;
+    }
+    let mut ballooned = BTreeSet::new();
+    let mut previous = None;
+    for _ in 0..count {
+        let pfn = reader.u32()?;
+        if previous.is_some_and(|value| pfn <= value) {
+            return None;
+        }
+        previous = Some(pfn);
+        ballooned.insert(pfn);
+    }
+    if !reader.done() || ballooned.len() != count {
+        return None;
+    }
+    Some(VirtioBalloon {
+        status: transport.status,
+        features: transport.features,
+        feature_select: transport.feature_select,
+        queue_select: transport.queue_select,
+        interrupt_status: transport.interrupt_status,
+        config_generation: transport.config_generation,
+        inflate,
+        deflate,
+        inflate_view,
+        deflate_view,
+        ballooned,
+        completed,
+    })
 }
 
 impl Default for VirtioBalloon {

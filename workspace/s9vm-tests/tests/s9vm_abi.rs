@@ -84,8 +84,8 @@ fn p0_block_does_not_collide_with_iommu_block() {
 
 #[test]
 fn abi_version_is_current() {
-    // Version 6: append-only IOMMU mapping surface over version 5.
-    assert_eq!(abi::VMM_ABI_VERSION, 7);
+    // Version 9: append-only Linux bzImage loader surface over version 8.
+    assert_eq!(abi::VMM_ABI_VERSION, 9);
     assert_eq!(abi::VMM_SNAPSHOT_FORMAT_VERSION, 8);
     assert_eq!(abi::VMM_SNAPSHOT_MAX_BYTES, 16 * 1024 * 1024);
     // A max-size disk plus snapshot metadata exceeds the snapshot bound, so
@@ -526,13 +526,13 @@ fn load_disk_syscall_number_is_stable() {
 
 #[test]
 fn migration_syscall_numbers_and_abi_are_stable() {
-    assert_eq!(SYS_VMM_MIG_OPEN, 605);
-    assert_eq!(SYS_VMM_MIG_CTL, 606);
-    assert_eq!(SYS_VMM_MIG_READ, 607);
-    assert_eq!(SYS_VMM_MIG_WRITE, 608);
-    assert_eq!(SYS_VMM_MIG_STATUS, 609);
+    assert_eq!(SYS_VMM_MIG_OPEN, 617);
+    assert_eq!(SYS_VMM_MIG_CTL, 618);
+    assert_eq!(SYS_VMM_MIG_READ, 619);
+    assert_eq!(SYS_VMM_MIG_WRITE, 620);
+    assert_eq!(SYS_VMM_MIG_STATUS, 621);
     assert_eq!(SYS_VMM_MIG_STATUS, SYS_VMM_MIG_OPEN + 4);
-    assert_eq!(abi::VMM_ABI_VERSION, 7);
+    assert_eq!(abi::VMM_ABI_VERSION, 9);
     assert_eq!(abi::VMM_MIGRATION_VERSION, 1);
     assert_eq!(abi::VMM_MIGRATION_MAX_CHUNK, 1024 * 1024);
     assert_eq!(abi::migration_direction::SOURCE, 1);
@@ -611,4 +611,35 @@ fn disk_constants_are_coherent() {
     // 128 KiB is exactly 256 sectors, the capacity documented for the load
     // call.
     assert_eq!(abi::VMM_DISK_DEFAULT_BYTES / abi::VMM_DISK_SECTOR_SIZE, 256);
+    // Chunked disk provisioning (phase 4) exceeds the single-call bound and
+    // stays sector-aligned.
+    assert!(abi::VMM_DISK_MAX_CHUNKED_BYTES > abi::VMM_DISK_MAX_BYTES);
+    assert_eq!(
+        abi::VMM_DISK_MAX_CHUNKED_BYTES % abi::VMM_DISK_SECTOR_SIZE,
+        0
+    );
+    assert!(abi::VMM_DISK_MAX_CHUNKED_BYTES >= 512 * 1024 * 1024);
+}
+
+#[test]
+fn chunked_disk_syscall_numbers_are_stable() {
+    assert_eq!(SYS_VMM_DISK_BEGIN, 608);
+    assert_eq!(SYS_VMM_DISK_WRITE, 609);
+    assert_eq!(SYS_VMM_DISK_BEGIN, SYS_VMM_DISPLAY_INPUT + 1);
+    assert_eq!(SYS_VMM_DISK_WRITE, SYS_VMM_DISK_BEGIN + 1);
+}
+
+#[test]
+fn linux_loader_surface_is_stable_and_bounded() {
+    use core::mem::{align_of, size_of};
+    assert_eq!(SYS_VMM_LOAD_LINUX, 616);
+    assert_eq!(abi::VMM_LINUX_ABI_VERSION, 1);
+    assert_eq!(abi::VMM_LINUX_IMAGE_MAX, 16 * 1024 * 1024);
+    assert_eq!(abi::VMM_LINUX_INITRD_MAX, 16 * 1024 * 1024);
+    assert_eq!(abi::VMM_LINUX_CMDLINE_MAX, 2048);
+    assert_eq!(abi::regs_flags::BOOT_PROTOCOL_64, 1);
+    assert_eq!(size_of::<abi::VmmLinuxRequest>(), 56);
+    assert_eq!(align_of::<abi::VmmLinuxRequest>(), 8);
+    assert_eq!(size_of::<abi::VmmLinuxInfo>(), 88);
+    assert_eq!(align_of::<abi::VmmLinuxInfo>(), 8);
 }

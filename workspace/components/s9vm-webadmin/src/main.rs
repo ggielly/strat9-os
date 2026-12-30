@@ -33,7 +33,9 @@
 //! and REST routes and authentication are documented on the `s9vm_webadmin`
 //! crate root; `GET /api/vms/<id>/console/ws` upgrades to a WebSocket whose
 //! first data frame carries the raw access token, allows one socket per VM,
-//! and polls console output every 20 ms.
+//! and polls console output every 20 ms. `GET /api/vms/<id>/display/ws` uses
+//! the same first-frame auth for the graphical text/VBE display (v1: x86 BIOS
+//! guests only; Windows/UEFI/OVMF out of scope).
 //!
 //! Transport security: this server speaks plain HTTP and WebSocket without
 //! TLS, so the access token travels in clear text: only expose it on a
@@ -43,6 +45,7 @@
 
 extern crate alloc;
 
+mod display_session;
 mod routes;
 mod ws_session;
 
@@ -410,7 +413,12 @@ async fn handle_connection(fd: usize, token: &'static str) {
         Err(_) => return,
     };
     let line = core::str::from_utf8(&buf[..first_line_end]).unwrap_or("");
-    let Some(id) = ws::ws_console_id(line) else {
+    let ws_target = if let Some(id) = ws::ws_console_id(line) {
+        Some((id, false))
+    } else {
+        ws::ws_display_id(line).map(|id| (id, true))
+    };
+    let Some((id, is_display)) = ws_target else {
         let app = routes::build_router(token);
         let mut http_buf = alloc::vec![0u8; HTTP_BUF_SIZE];
         let socket = ReplaySocket {
@@ -451,7 +459,11 @@ async fn handle_connection(fd: usize, token: &'static str) {
     if !write_all(fd, response.as_bytes()).await {
         return;
     }
-    ws_session::run(fd, id, token, &buf[header_end..len]).await;
+    if is_display {
+        display_session::run(fd, id, token, &buf[header_end..len]).await;
+    } else {
+        ws_session::run(fd, id, token, &buf[header_end..len]).await;
+    }
 }
 
 /// Non-blocking single accept attempt; excess clients stay in the backlog.

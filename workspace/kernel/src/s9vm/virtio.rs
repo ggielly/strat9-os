@@ -660,6 +660,25 @@ impl SplitQueue {
             && self.used == queue.used
     }
 
+    /// Driver/device ring cursors `(last_avail, last_used)`.
+    pub const fn cursors(&self) -> (u16, u16) {
+        (self.last_avail, self.last_used)
+    }
+
+    /// Restores the ring cursors captured by [`Self::cursors`].
+    ///
+    /// Returns `false` (leaving the cursors untouched) when `last_used` is
+    /// ahead of `last_avail` by more than the queue size, which cannot happen
+    /// for a real split queue.
+    pub fn set_cursors(&mut self, last_avail: u16, last_used: u16) -> bool {
+        if last_avail.wrapping_sub(last_used) > self.size {
+            return false;
+        }
+        self.last_avail = last_avail;
+        self.last_used = last_used;
+        true
+    }
+
     /// Guest-physical address of descriptor `index`.
     pub fn descriptor_gpa(self, index: u16) -> Option<u64> {
         if index >= self.size {
@@ -960,3 +979,219 @@ impl SplitQueue {
         Ok(self.avail_flags(memory)? & VIRTQ_AVAIL_F_NO_INTERRUPT != 0)
     }
 }
+
+/// Snapshot helper: little-endian 32-bit field.
+pub(crate) fn snap_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// Snapshot helper: little-endian 64-bit field.
+pub(crate) fn snap_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// Device snapshot header magic.
+pub(crate) const SNAPSHOT_MAGIC: &[u8; 4] = b"S9DV";
+/// Device snapshot format version.
+const SNAPSHOT_VERSION: u8 = 1;
+/// Snapshot kind tags, one per virtio device blob.
+pub(crate) const SNAPSHOT_KIND_CONSOLE: u8 = 1;
+pub(crate) const SNAPSHOT_KIND_BLK: u8 = 2;
+pub(crate) const SNAPSHOT_KIND_NET: u8 = 3;
+pub(crate) const SNAPSHOT_KIND_RNG: u8 = 4;
+pub(crate) const SNAPSHOT_KIND_BALLOON: u8 = 5;
+pub(crate) const SNAPSHOT_KIND_VSOCK: u8 = 6;
+pub(crate) const SNAPSHOT_KIND_GPU: u8 = 7;
+pub(crate) const SNAPSHOT_KIND_INPUT: u8 = 8;
+
+/// True when a device slice carries the tagged snapshot header.
+pub(crate) fn has_snapshot_header(bytes: &[u8]) -> bool {
+    bytes.starts_with(SNAPSHOT_MAGIC)
+}
+
+/// Starts a device snapshot blob with magic, kind and version.
+pub(crate) fn encode_snapshot_header(out: &mut Vec<u8>, kind: u8) {
+    out.extend_from_slice(SNAPSHOT_MAGIC);
+    out.push(kind);
+    out.push(SNAPSHOT_VERSION);
+}
+
+/// Bounded little-endian reader for device snapshot blobs.
+pub(crate) struct SnapshotReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SnapshotReader<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    pub(crate) fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(len)?;
+        let slice = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+
+    pub(crate) fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    pub(crate) fn bool(&mut self) -> Option<bool> {
+        match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+
+    pub(crate) fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    pub(crate) fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    pub(crate) fn done(&self) -> bool {
+        self.pos == self.bytes.len()
+    }
+}
+
+/// Checks and consumes a device snapshot header.
+pub(crate) fn decode_snapshot_header(reader: &mut SnapshotReader<'_>, kind: u8) -> bool {
+    if reader.take(4) != Some(SNAPSHOT_MAGIC.as_slice()) {
+        return false;
+    }
+    reader.u8() == Some(kind) && reader.u8() == Some(SNAPSHOT_VERSION)
+}
+
+/// Transport/feature state common to every virtio device snapshot.
+pub(crate) struct TransportState {
+    pub status: u32,
+    pub features: DeviceFeatures,
+    pub feature_select: u32,
+    pub queue_select: u32,
+    pub interrupt_status: u32,
+    pub config_generation: u32,
+}
+
+/// Writes the transport/feature block shared by all device blobs.
+pub(crate) fn encode_transport(out: &mut Vec<u8>, transport: &TransportState) {
+    snap_u32(out, transport.status);
+    snap_u32(out, transport.feature_select);
+    snap_u32(out, transport.queue_select);
+    snap_u32(out, transport.interrupt_status);
+    snap_u32(out, transport.config_generation);
+    snap_u64(out, transport.features.device());
+    snap_u64(out, transport.features.driver());
+    snap_u64(out, transport.features.negotiated());
+}
+
+/// Decodes and validates the transport/feature block.
+///
+/// Rejects unknown status/interrupt bits, out-of-range selectors and feature
+/// states that do not match `expected_offer`.
+pub(crate) fn decode_transport(
+    reader: &mut SnapshotReader<'_>,
+    expected_offer: u64,
+) -> Option<TransportState> {
+    let status = reader.u32()?;
+    validate_status(status).ok()?;
+    let feature_select = reader.u32()?;
+    if feature_select > 1 {
+        return None;
+    }
+    let queue_select = reader.u32()?;
+    if queue_select > 1 {
+        return None;
+    }
+    let interrupt_status = reader.u32()?;
+    if interrupt_status & !3 != 0 {
+        return None;
+    }
+    let config_generation = reader.u32()?;
+    let device = reader.u64()?;
+    let driver = reader.u64()?;
+    let negotiated = reader.u64()?;
+    if device != expected_offer {
+        return None;
+    }
+    if negotiated != 0 && negotiated != driver & device {
+        return None;
+    }
+    let mut features = DeviceFeatures::new(device);
+    features.write_driver_word(0, driver as u32);
+    features.write_driver_word(1, (driver >> 32) as u32);
+    if negotiated != 0 && features.negotiate().ok()? != negotiated {
+        return None;
+    }
+    Some(TransportState {
+        status,
+        features,
+        feature_select,
+        queue_select,
+        interrupt_status,
+        config_generation,
+    })
+}
+
+/// Writes one queue state plus the split-queue cursors of its live view.
+pub(crate) fn encode_queue_snapshot(
+    out: &mut Vec<u8>,
+    state: &QueueState,
+    view: Option<&SplitQueue>,
+) {
+    out.extend_from_slice(&state.num.to_le_bytes());
+    snap_u64(out, state.desc);
+    snap_u64(out, state.avail);
+    snap_u64(out, state.used);
+    out.push(u8::from(state.ready));
+    let (last_avail, last_used) = view.map(SplitQueue::cursors).unwrap_or((0, 0));
+    out.extend_from_slice(&last_avail.to_le_bytes());
+    out.extend_from_slice(&last_used.to_le_bytes());
+}
+
+/// Decodes and validates one queue state and rebuilds its split-queue view.
+pub(crate) fn decode_queue_snapshot(
+    reader: &mut SnapshotReader<'_>,
+) -> Option<(QueueState, Option<SplitQueue>)> {
+    let num = reader.u16()?;
+    let desc = reader.u64()?;
+    let avail = reader.u64()?;
+    let used = reader.u64()?;
+    let ready = reader.bool()?;
+    let last_avail = reader.u16()?;
+    let last_used = reader.u16()?;
+    let state = QueueState {
+        num,
+        desc,
+        avail,
+        used,
+        ready,
+    };
+    let view = if ready {
+        state.validate().ok()?;
+        let mut queue = state.split().ok()?;
+        if !queue.set_cursors(last_avail, last_used) {
+            return None;
+        }
+        Some(queue)
+    } else {
+        if num != 0 {
+            let mut probe = QueueState::default();
+            probe.set_num(num).ok()?;
+        }
+        if last_avail != 0 || last_used != 0 {
+            return None;
+        }
+        None
+    };
+    Some((state, view))
+}
+

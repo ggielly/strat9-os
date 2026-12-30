@@ -36,12 +36,11 @@
 
 use alloc::{collections::VecDeque, vec::Vec};
 
-use super::state::{read_section, write_section, StateError, StateIo};
 use super::virtio::{
-    apply_status, read_queue_state, read_split_queue, validate_interrupt_status, validate_queue_state,
-    validate_select,
-    validate_status, write_queue_state, write_split_queue, DeviceFeatures, QueueBudget,
-    QueueMemory, QueueNotify, QueueState, SplitQueue,
+    apply_status, decode_queue_snapshot, decode_snapshot_header, decode_transport,
+    encode_queue_snapshot, encode_snapshot_header, encode_transport, has_snapshot_header, snap_u32,
+    DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState, SnapshotReader, SplitQueue,
+    TransportState, SNAPSHOT_KIND_CONSOLE,
 };
 
 // ---------------------------------------------------------------------------
@@ -122,6 +121,9 @@ pub mod feature_hi {
 pub const QUEUE_RX: u32 = 0;
 /// Transmit queue index.
 pub const QUEUE_TX: u32 = 1;
+/// Feature offer advertised by this device.
+const FEATURE_OFFER: u64 =
+    feature_lo::CONSOLE_SIZE as u64 | ((feature_hi::VERSION_1 as u64) << 32);
 /// Console width reported in the config space.
 pub const COLS: u16 = 80;
 /// Console height reported in the config space.
@@ -239,117 +241,53 @@ impl VirtioConsole {
         // only after a receive buffer is actually completed.
     }
 
-    /// Serialises the complete transport and buffers for snapshot/migration.
+    /// Serialises transport/queue state and buffered input/output bytes.
+    ///
+    /// Layout (little-endian): `S9DV` header, transport/feature block, receive
+    /// and transmit `QueueState`s with split-queue cursors, output length +
+    /// bytes, input length + bytes.
     pub fn snapshot_state(&self) -> Vec<u8> {
-        let mut io = StateIo::writer(128 + self.output.len() + self.input.len());
-        let encoded = (|| -> Result<(), StateError> {
-            write_section(&mut io, DEVICE_ID)?;
-            io.write_u32(self.status)?;
-            self.features.write_state(&mut io)?;
-            io.write_u32(self.feature_select)?;
-            io.write_u32(self.queue_select)?;
-            io.write_u32(self.interrupt_status)?;
-            io.write_u32(self.config_generation)?;
-            write_queue_state(&mut io, &self.rx)?;
-            write_queue_state(&mut io, &self.tx)?;
-            write_split_queue(&mut io, &self.rx_queue)?;
-            write_split_queue(&mut io, &self.tx_queue)?;
-            io.write_blob(&self.output, OUTPUT_CAPACITY)?;
-            let (first, second) = self.input.as_slices();
-            let input_len = first.len() + second.len();
-            if input_len > INPUT_CAPACITY {
-                return Err(StateError::LimitExceeded);
-            }
-            io.write_u32(input_len as u32)?;
-            io.write_blob(first, INPUT_CAPACITY)?;
-            io.write_blob(second, INPUT_CAPACITY)?;
-            Ok(())
-        })();
-        if encoded.is_err() {
-            return Vec::new();
-        }
-        io.finish()
+        let mut out = Vec::with_capacity(160 + self.output.len() + self.input.len());
+        encode_snapshot_header(&mut out, SNAPSHOT_KIND_CONSOLE);
+        encode_transport(
+            &mut out,
+            &TransportState {
+                status: self.status,
+                features: self.features,
+                feature_select: self.feature_select,
+                queue_select: self.queue_select,
+                interrupt_status: self.interrupt_status,
+                config_generation: self.config_generation,
+            },
+        );
+        encode_queue_snapshot(&mut out, &self.rx, self.rx_queue.as_ref());
+        encode_queue_snapshot(&mut out, &self.tx, self.tx_queue.as_ref());
+        snap_u32(&mut out, self.output.len() as u32);
+        out.extend_from_slice(&self.output);
+        snap_u32(&mut out, self.input.len() as u32);
+        let (first, second) = self.input.as_slices();
+        out.extend_from_slice(first);
+        out.extend_from_slice(second);
+        out
     }
 
-    /// Restores the complete state produced by [`Self::snapshot_state`].
+    /// Restores the state produced by [`Self::snapshot_state`].
+    ///
+    /// Also accepts the legacy untagged buffer-only blob. Rejects malformed or
+    /// truncated blobs without mutating `self`.
     pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
-        let mut io = StateIo::reader(bytes);
-        let parsed = (|| -> Result<_, StateError> {
-            read_section(&mut io, DEVICE_ID)?;
-            let status = io.read_u32()?;
-            validate_status(status)?;
-            let expected = u64::from(feature_lo::CONSOLE_SIZE)
-                | (u64::from(feature_hi::VERSION_1) << 32);
-            let features = DeviceFeatures::read_state(&mut io, expected)?;
-            let feature_select = io.read_u32()?;
-            validate_select(feature_select)?;
-            let queue_select = io.read_u32()?;
-            validate_select(queue_select)?;
-            let interrupt_status = io.read_u32()?;
-            validate_interrupt_status(interrupt_status)?;
-            let config_generation = io.read_u32()?;
-            let rx = read_queue_state(&mut io, QUEUE_NUM_MAX)?;
-            let tx = read_queue_state(&mut io, QUEUE_NUM_MAX)?;
-            let rx_queue = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
-            let tx_queue = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
-            validate_queue_state(&rx, &rx_queue)?;
-            validate_queue_state(&tx, &tx_queue)?;
-            let output = io.read_blob(OUTPUT_CAPACITY)?.to_vec();
-            let total = io.read_u32()? as usize;
-            let first = io.read_blob(INPUT_CAPACITY)?;
-            let second = io.read_blob(INPUT_CAPACITY)?;
-            if first.len().checked_add(second.len()) != Some(total) || total > INPUT_CAPACITY {
-                return Err(StateError::InvalidValue);
-            }
-            io.ensure_end()?;
-            Ok((
-                status,
-                features,
-                feature_select,
-                queue_select,
-                interrupt_status,
-                config_generation,
-                rx,
-                tx,
-                rx_queue,
-                tx_queue,
-                output,
-                first,
-                second,
-            ))
-        })();
-        let Ok((
-            status,
-            features,
-            feature_select,
-            queue_select,
-            interrupt_status,
-            config_generation,
-            rx,
-            tx,
-            rx_queue,
-            tx_queue,
-            output,
-            first,
-            second,
-        )) = parsed
-        else {
+        if has_snapshot_header(bytes) {
+            let Some(restored) = decode_console_snapshot(bytes) else {
+                return false;
+            };
+            *self = restored;
+            return true;
+        }
+        let Some((output, input)) = restore_legacy_buffers(bytes) else {
             return false;
         };
-        self.status = status;
-        self.features = features;
-        self.feature_select = feature_select;
-        self.queue_select = queue_select;
-        self.interrupt_status = interrupt_status;
-        self.config_generation = config_generation;
-        self.rx = rx;
-        self.tx = tx;
-        self.rx_queue = rx_queue;
-        self.tx_queue = tx_queue;
         self.output = output;
-        self.input.clear();
-        self.input.extend(first.iter().copied());
-        self.input.extend(second.iter().copied());
+        self.input = input;
         true
     }
 
@@ -704,6 +642,65 @@ impl VirtioConsole {
         self.tx_queue = Some(queue);
         total
     }
+}
+
+fn decode_console_snapshot(bytes: &[u8]) -> Option<VirtioConsole> {
+    let mut reader = SnapshotReader::new(bytes);
+    if !decode_snapshot_header(&mut reader, SNAPSHOT_KIND_CONSOLE) {
+        return None;
+    }
+    let transport = decode_transport(&mut reader, FEATURE_OFFER)?;
+    let (rx, rx_queue) = decode_queue_snapshot(&mut reader)?;
+    let (tx, tx_queue) = decode_queue_snapshot(&mut reader)?;
+    let out_len = reader.u32()? as usize;
+    if out_len > OUTPUT_CAPACITY {
+        return None;
+    }
+    let output = reader.take(out_len)?.to_vec();
+    let in_len = reader.u32()? as usize;
+    if in_len > INPUT_CAPACITY {
+        return None;
+    }
+    let input = reader.take(in_len)?.iter().copied().collect();
+    if !reader.done() {
+        return None;
+    }
+    Some(VirtioConsole {
+        status: transport.status,
+        features: transport.features,
+        feature_select: transport.feature_select,
+        queue_select: transport.queue_select,
+        interrupt_status: transport.interrupt_status,
+        config_generation: transport.config_generation,
+        rx,
+        tx,
+        rx_queue,
+        tx_queue,
+        input,
+        output,
+    })
+}
+
+fn restore_legacy_buffers(bytes: &[u8]) -> Option<(Vec<u8>, VecDeque<u8>)> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let out_len = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+    let mut cursor = 4usize;
+    let out_end = cursor.checked_add(out_len)?;
+    if out_len > OUTPUT_CAPACITY || out_end + 4 > bytes.len() {
+        return None;
+    }
+    let output = bytes[cursor..out_end].to_vec();
+    cursor = out_end;
+    let in_len = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().ok()?) as usize;
+    cursor += 4;
+    let in_end = cursor.checked_add(in_len)?;
+    if in_len > INPUT_CAPACITY || in_end != bytes.len() {
+        return None;
+    }
+    let input = bytes[cursor..in_end].iter().copied().collect();
+    Some((output, input))
 }
 
 impl Default for VirtioConsole {

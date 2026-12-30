@@ -34,13 +34,13 @@
 //! the right one (512-byte sectors), so the storage layer can be swapped
 //! without touching the transport or the request parser.
 
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 
-use super::state::{read_section, write_section, StateError, StateIo};
 use super::virtio::{
-    apply_status, read_queue_state, read_split_queue, validate_interrupt_status, validate_queue_state,
-    validate_select, validate_status, write_queue_state, write_split_queue, DeviceFeatures,
-    QueueBudget, QueueMemory, QueueNotify, QueueState, SplitQueue, MAX_HEADS_PER_NOTIFY,
+    apply_status, decode_queue_snapshot, decode_snapshot_header, decode_transport,
+    encode_queue_snapshot, encode_snapshot_header, encode_transport, snap_u32, DeviceFeatures,
+    QueueBudget, QueueMemory, QueueNotify, QueueState, SnapshotReader, SplitQueue, TransportState,
+    MAX_HEADS_PER_NOTIFY, SNAPSHOT_KIND_BLK,
 };
 
 // ---------------------------------------------------------------------------
@@ -158,6 +158,14 @@ pub struct VirtioBlk {
     last_status: u8,
 }
 
+fn offered_features(read_only: bool) -> u64 {
+    let mut offered = (u64::from(feature_hi::VERSION_1) << 32) | u64::from(feature_lo::FLUSH);
+    if read_only {
+        offered |= u64::from(feature_lo::RO);
+    }
+    offered
+}
+
 impl VirtioBlk {
     /// Creates a writable zeroed disk of `capacity` bytes (rounded up to a
     /// sector).
@@ -175,13 +183,19 @@ impl VirtioBlk {
 
     /// Shared constructor for both access modes.
     fn with_mode(capacity: usize, read_only: bool) -> Self {
+        Self::try_with_mode(capacity, read_only).expect("virtio-blk disk allocation failed")
+    }
+
+    /// Fallible constructor: returns `None` when the backing disk cannot be
+    /// allocated, leaving the caller free to report an out-of-memory error.
+    fn try_with_mode(capacity: usize, read_only: bool) -> Option<Self> {
         let sectors = capacity.div_ceil(SECTOR_SIZE);
-        let mut device_features =
-            (u64::from(feature_hi::VERSION_1) << 32) | u64::from(feature_lo::FLUSH);
-        if read_only {
-            device_features |= u64::from(feature_lo::RO);
-        }
-        Self {
+        let len = sectors.checked_mul(SECTOR_SIZE)?;
+        let mut disk = Vec::new();
+        disk.try_reserve_exact(len).ok()?;
+        disk.resize(len, 0);
+        let device_features = offered_features(read_only);
+        Some(Self {
             status: 0,
             features: DeviceFeatures::new(device_features),
             feature_select: 0,
@@ -190,11 +204,11 @@ impl VirtioBlk {
             config_generation: 0,
             queue: QueueState::default(),
             queue_view: None,
-            disk: vec![0u8; sectors * SECTOR_SIZE],
+            disk,
             read_only,
             completed: 0,
             last_status: request_status::OK,
-        }
+        })
     }
 
     /// True if the device rejects write requests.
@@ -208,11 +222,7 @@ impl VirtioBlk {
     /// privileged kernel toggle after the guest has been stopped.
     pub fn set_read_only(&mut self, read_only: bool) {
         self.read_only = read_only;
-        let mut offered = (u64::from(feature_hi::VERSION_1) << 32) | u64::from(feature_lo::FLUSH);
-        if read_only {
-            offered |= u64::from(feature_lo::RO);
-        }
-        self.features.set_device_offer(offered);
+        self.features.set_device_offer(offered_features(read_only));
         self.status &= !(status::FEATURES_OK | status::DRIVER_OK);
     }
 
@@ -231,6 +241,49 @@ impl VirtioBlk {
         &self.disk
     }
 
+    /// Serialises transport/queue state, counters and the backing disk.
+    ///
+    /// Layout (little-endian): `S9DV` header, read-only flag, transport/feature
+    /// block, request `QueueState` with split-queue cursors, completed counter,
+    /// last status byte, disk length and disk bytes.
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(160 + self.disk.len());
+        encode_snapshot_header(&mut out, SNAPSHOT_KIND_BLK);
+        out.push(u8::from(self.read_only));
+        encode_transport(
+            &mut out,
+            &TransportState {
+                status: self.status,
+                features: self.features,
+                feature_select: self.feature_select,
+                queue_select: self.queue_select,
+                interrupt_status: self.interrupt_status,
+                config_generation: self.config_generation,
+            },
+        );
+        encode_queue_snapshot(&mut out, &self.queue, self.queue_view.as_ref());
+        snap_u32(&mut out, self.completed);
+        out.push(self.last_status);
+        snap_u32(&mut out, self.disk.len() as u32);
+        out.extend_from_slice(&self.disk);
+        out
+    }
+
+    /// Restores the state produced by [`Self::snapshot_state`].
+    ///
+    /// Keeps the backing disk capacity from the snapshot, rejects malformed
+    /// blobs without mutating `self`, and never re-runs feature negotiation/reset.
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        let Some(restored) = decode_blk_snapshot(bytes) else {
+            return false;
+        };
+        if restored.disk.len() != self.disk.len() || restored.read_only != self.read_only {
+            return false;
+        }
+        *self = restored;
+        true
+    }
+
     /// Replaces the backing disk bytes (same length or shorter, zero-padded).
     pub fn restore_disk(&mut self, bytes: &[u8]) {
         let len = self.disk.len();
@@ -240,103 +293,35 @@ impl VirtioBlk {
         }
     }
 
-    /// Serialises the complete transport and request state (disk excluded).
-    pub fn snapshot_state(&self) -> Vec<u8> {
-        let mut io = StateIo::writer(128);
-        let encoded = (|| -> Result<(), StateError> {
-            write_section(&mut io, DEVICE_ID)?;
-            io.write_u32(self.status)?;
-            io.write_bool(self.read_only)?;
-            self.features.write_state(&mut io)?;
-            io.write_u32(self.feature_select)?;
-            io.write_u32(self.queue_select)?;
-            io.write_u32(self.interrupt_status)?;
-            io.write_u32(self.config_generation)?;
-            write_queue_state(&mut io, &self.queue)?;
-            write_split_queue(&mut io, &self.queue_view)?;
-            io.write_u32(self.completed)?;
-            io.write_u8(self.last_status)?;
-            Ok(())
-        })();
-        if encoded.is_err() {
-            return Vec::new();
+    /// Resizes the backing disk to `capacity` bytes (rounded up to a sector),
+    /// zero-filling it and resetting the device transport state while
+    /// preserving the access mode. Returns `false` (old disk untouched) when
+    /// allocation fails.
+    pub fn resize_disk(&mut self, capacity: usize) -> bool {
+        let read_only = self.read_only;
+        match Self::try_with_mode(capacity, read_only) {
+            Some(device) => {
+                *self = device;
+                true
+            }
+            None => false,
         }
-        io.finish()
     }
 
-    /// Restores the complete state produced by [`Self::snapshot_state`].
-    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
-        let mut io = StateIo::reader(bytes);
-        let parsed = (|| -> Result<_, StateError> {
-            read_section(&mut io, DEVICE_ID)?;
-            let status = io.read_u32()?;
-            validate_status(status)?;
-            let read_only = io.read_bool()?;
-            if read_only != self.read_only {
-                return Err(StateError::InvalidValue);
-            }
-            let mut expected =
-                (u64::from(feature_hi::VERSION_1) << 32) | u64::from(feature_lo::FLUSH);
-            if self.read_only {
-                expected |= u64::from(feature_lo::RO);
-            }
-            let features = DeviceFeatures::read_state(&mut io, expected)?;
-            let feature_select = io.read_u32()?;
-            validate_select(feature_select)?;
-            let queue_select = io.read_u32()?;
-            validate_select(queue_select)?;
-            let interrupt_status = io.read_u32()?;
-            validate_interrupt_status(interrupt_status)?;
-            let config_generation = io.read_u32()?;
-            let queue = read_queue_state(&mut io, QUEUE_NUM_MAX)?;
-            let queue_view = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
-            validate_queue_state(&queue, &queue_view)?;
-            let completed = io.read_u32()?;
-            let last_status = io.read_u8()?;
-            if last_status > request_status::UNSUPPORTED {
-                return Err(StateError::InvalidValue);
-            }
-            io.ensure_end()?;
-            Ok((
-                status,
-                read_only,
-                features,
-                feature_select,
-                queue_select,
-                interrupt_status,
-                config_generation,
-                queue,
-                queue_view,
-                completed,
-                last_status,
-            ))
-        })();
-        let Ok((
-            status,
-            read_only,
-            features,
-            feature_select,
-            queue_select,
-            interrupt_status,
-            config_generation,
-            queue,
-            queue_view,
-            completed,
-            last_status,
-        )) = parsed
-        else {
+    /// Writes `data` at byte `offset` of the backing disk.
+    ///
+    /// Returns `false` when the span does not fit entirely inside the disk.
+    pub fn write_disk_range(&mut self, offset: u64, data: &[u8]) -> bool {
+        let Ok(start) = usize::try_from(offset) else {
             return false;
         };
-        self.status = status;
-        self.features = features;
-        self.feature_select = feature_select;
-        self.queue_select = queue_select;
-        self.interrupt_status = interrupt_status;
-        self.config_generation = config_generation;
-        self.queue = queue;
-        self.queue_view = queue_view;
-        self.completed = completed;
-        self.last_status = last_status;
+        let Some(end) = start.checked_add(data.len()) else {
+            return false;
+        };
+        if end > self.disk.len() {
+            return false;
+        }
+        self.disk[start..end].copy_from_slice(data);
         true
     }
 
@@ -723,6 +708,43 @@ impl VirtioBlk {
         self.last_status = status_byte;
         written
     }
+}
+
+fn decode_blk_snapshot(bytes: &[u8]) -> Option<VirtioBlk> {
+    let mut reader = SnapshotReader::new(bytes);
+    if !decode_snapshot_header(&mut reader, SNAPSHOT_KIND_BLK) {
+        return None;
+    }
+    let read_only = reader.bool()?;
+    let transport = decode_transport(&mut reader, offered_features(read_only))?;
+    let (queue, queue_view) = decode_queue_snapshot(&mut reader)?;
+    let completed = reader.u32()?;
+    let last_status = reader.u8()?;
+    if last_status > request_status::UNSUPPORTED {
+        return None;
+    }
+    let disk_len = reader.u32()? as usize;
+    if disk_len % SECTOR_SIZE != 0 {
+        return None;
+    }
+    let disk = reader.take(disk_len)?.to_vec();
+    if !reader.done() {
+        return None;
+    }
+    Some(VirtioBlk {
+        status: transport.status,
+        features: transport.features,
+        feature_select: transport.feature_select,
+        queue_select: transport.queue_select,
+        interrupt_status: transport.interrupt_status,
+        config_generation: transport.config_generation,
+        queue,
+        queue_view,
+        disk,
+        read_only,
+        completed,
+        last_status,
+    })
 }
 
 impl Default for VirtioBlk {

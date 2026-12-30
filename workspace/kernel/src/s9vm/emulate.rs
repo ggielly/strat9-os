@@ -32,26 +32,35 @@
 //! # Contents
 //!
 //! - [`PhysMemory`]: the only side effect of the module (physical memory
-//!   access); the kernel uses the higher-half direct map, the tests a byte
-//!   vector;
+//! access); the kernel uses the higher-half direct map, the tests a byte
+//! vector;
 //! - [`MemoryView`]: guest-linear and guest-physical reads/writes, built on the
-//!   two page-table walks ([`walk_second_level`], [`walk_guest`]);
+//! two page-table walks ([`walk_second_level`], [`walk_guest`]);
 //! - [`GuestContext`]: the few vCPU facts the replay needs (general registers,
-//!   instruction pointer, `CR3`, paging state);
+//! instruction pointer, `CR3`, paging state);
 //! - [`Devices`]: the modeled devices;
 //! - [`handle_exit`]: the entry point, called once per exit, which returns
-//!   whether the exit was fully consumed.
+//! whether the exit was fully consumed.
 //!
 //! Everything here is pure apart from `PhysMemory`: page walks, instruction
 //! replay and device behaviour are all covered by host tests. The kernel
 //! supplies `PhysMemory` and `GuestContext` (see `machine.rs`).
+//!
+//! # Graphical console devices
+//!
+//! The devices wired here target v1's x86 16/32-bit BIOS guests: Bochs VBE on
+//! `0x1CE`/`0x1CF` (fixed LFB at [`vbe::LFB_BASE`]) and the PS/2 mouse behind
+//! the 8042. virtio-gpu and two virtio-input personalities (keyboard and
+//! tablet) are exposed to Linux guests in phase 4. Windows, UEFI and OVMF are
+//! out of scope for v1; phase 0 (boot/HLT and the VGA 16-bit fix) is on
+//! another branch.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
     apic::{reg as apic_reg, x2apic, LocalApic, TSC_DEADLINE_MSR},
-    decode::{self, Decoded, MemoryAccess, PortAccess},
+    decode::{self, Decoded, MemoryAccess, PortAccess, StringAccess, StringOp},
     dma::{self, Dma},
     exit::ExitClass,
     fdc::{self, FloppyController},
@@ -67,6 +76,7 @@ use super::{
     system::{cr8_to_tpr, decode_cr8_access, tpr_to_cr8, Cr8Access, SystemControl},
     uart::{self, Uart},
     vga::Vga,
+    virtio,
     virtio::QueueMemory,
     virtio_balloon::VirtioBalloon,
     virtio_blk::VirtioBlk,
@@ -75,6 +85,19 @@ use super::{
     virtio_rng::VirtioRng,
     virtio_vsock::VirtioVsock,
 };
+
+// Declared under `emulate` so host test crates that include `emulate.rs` via
+// `#[path]` pick them up automatically; re-exported at `s9vm::vbe` etc.
+#[path = "vbe.rs"]
+pub mod vbe;
+#[path = "virtio_gpu.rs"]
+pub mod virtio_gpu;
+#[path = "virtio_input.rs"]
+pub mod virtio_input;
+
+use vbe::Vbe;
+use virtio_gpu::VirtioGpu;
+use virtio_input::VirtioInput;
 
 /// Page size of the second-level and guest page tables.
 pub const PAGE_SIZE: u64 = 4096;
@@ -132,6 +155,18 @@ pub const BALLOON_IRQ_VECTOR: u8 = 0x25;
 pub const VSOCK_BASE: u64 = 0xFEB0_5000;
 /// Interrupt vector used to signal the vsock device.
 pub const VSOCK_IRQ_VECTOR: u8 = 0x26;
+/// Base of the virtio-gpu transport page (virtio-mmio layout, phase 4).
+pub const GPU_BASE: u64 = 0xFEB0_6000;
+/// Interrupt vector used to signal virtio-gpu.
+pub const GPU_IRQ_VECTOR: u8 = 0x27;
+/// Base of the virtio-input keyboard transport page (virtio-mmio layout).
+pub const INPUT_KEYBOARD_BASE: u64 = 0xFEB0_7000;
+/// Interrupt vector used to signal the virtio-input keyboard.
+pub const INPUT_KEYBOARD_IRQ_VECTOR: u8 = 0x29;
+/// Base of the virtio-input tablet transport page (virtio-mmio layout).
+pub const INPUT_TABLET_BASE: u64 = 0xFEB0_8000;
+/// Interrupt vector used to signal the virtio-input tablet.
+pub const INPUT_TABLET_IRQ_VECTOR: u8 = 0x2A;
 /// I/O APIC line wired to the console.
 pub const CONSOLE_IRQ_LINE: usize = 16;
 /// I/O APIC line wired to the block device.
@@ -144,6 +179,12 @@ pub const RNG_IRQ_LINE: usize = 20;
 pub const BALLOON_IRQ_LINE: usize = 21;
 /// I/O APIC line wired to the vsock device.
 pub const VSOCK_IRQ_LINE: usize = 22;
+/// I/O APIC line wired to virtio-gpu.
+pub const GPU_IRQ_LINE: usize = 23;
+/// I/O APIC line wired to the virtio-input keyboard.
+pub const INPUT_KEYBOARD_IRQ_LINE: usize = 24;
+/// I/O APIC line wired to the virtio-input tablet.
+pub const INPUT_TABLET_IRQ_LINE: usize = 25;
 /// Interrupt vector used to signal the console.
 ///
 /// The virtio-mmio transport does not define its own interrupt: the platform
@@ -670,6 +711,246 @@ impl<'a> MemoryView<'a> {
     }
 }
 
+/// Returns the VGA window offset for a guest-physical address inside
+/// `A0000-AFFFF`.
+fn vga_aperture_offset(gpa: u64) -> Option<u32> {
+    let offset = gpa.checked_sub(VGA_APERTURE_BASE)?;
+    (offset < VGA_APERTURE_LEN).then_some(offset as u32)
+}
+
+/// Executes one decoded `MOVS`/`STOS` memory instruction, routing accesses in
+/// the VGA `A0000-AFFFF` aperture through the 8-bit VGA model and other
+/// accesses through guest physical memory.
+///
+/// Address and counter width follow the architectural address size: 16 bits
+/// in real/16-bit protected mode, 32 bits with `0x67` in 64-bit mode, 64 bits
+/// otherwise. The direction flag selects increment/decrement. A repeated
+/// instruction stops after [`MAX_STRING_ITERATIONS`] elements and leaves `RIP`
+/// on the instruction when `RCX != 0` so the next exit resumes it; on a memory
+/// fault it also leaves `RIP` on the instruction and returns `false` after
+/// committing only the elements that completed. Returns `true` when the exit
+/// was consumed (at least the first iteration touched VGA, or `RCX == 0`).
+pub fn execute_string_memory(
+    devices: &mut Devices,
+    view: &mut MemoryView<'_>,
+    guest: &mut dyn GuestContext,
+    access: &StringAccess,
+) -> bool {
+    if !matches!(access.size, 1 | 2 | 4 | 8) {
+        return false;
+    }
+    let address_bits = if guest.default_16bit() {
+        if access.address_size_override {
+            32
+        } else {
+            16
+        }
+    } else if access.address_size_override {
+        32
+    } else {
+        64
+    };
+    let mask = address_mask(address_bits);
+    let size = access.size;
+    let source_base = guest.ds_base();
+    let dest_base = guest.es_base();
+    let mut si = guest.gpr(6) & mask;
+    let mut di = guest.gpr(7) & mask;
+    let mut count = if access.repeat { guest.gpr(1) & mask } else { 1 };
+    let negative = guest.rflags() & (1 << 10) != 0;
+    let step = if negative {
+        -i64::from(size)
+    } else {
+        i64::from(size)
+    };
+
+    // Reject a non-VGA string edge before mutating any state. The EPT exit
+    // is only ours when this instruction actually reaches the VGA window.
+    if access.repeat && count == 0 {
+        guest.set_rip(access.next_rip);
+        return true;
+    }
+    let source_vga =
+        access.op == StringOp::Movs && linear_touches_vga(view, source_base, si, size);
+    let dest_vga = linear_touches_vga(view, dest_base, di, size);
+    if !source_vga && !dest_vga {
+        return false;
+    }
+
+    let mut iterations = if access.repeat {
+        core::cmp::min(count, MAX_STRING_ITERATIONS)
+    } else {
+        1
+    };
+    while iterations != 0 {
+        if access.op == StringOp::Movs {
+            let Some((value, _)) = read_element_linear(devices, view, source_base, si, size) else {
+                return false;
+            };
+            if write_element_linear(devices, view, dest_base, di, size, value).is_none() {
+                return false;
+            }
+        } else if write_element_linear(devices, view, dest_base, di, size, guest.gpr(0)).is_none()
+        {
+            return false;
+        }
+        si = (si as i64).wrapping_add(step) as u64 & mask;
+        di = (di as i64).wrapping_add(step) as u64 & mask;
+        if access.repeat {
+            count -= 1;
+            write_address_register(guest, 1, count, address_bits);
+        }
+        write_address_register(guest, 6, si, address_bits);
+        write_address_register(guest, 7, di, address_bits);
+        iterations -= 1;
+        if access.repeat && count == 0 {
+            guest.set_rip(access.next_rip);
+            return true;
+        }
+    }
+    if !access.repeat {
+        guest.set_rip(access.next_rip);
+    }
+    true
+}
+
+/// Mask for an address/counter width in bits.
+const fn address_mask(bits: u8) -> u64 {
+    match bits {
+        16 => 0xFFFF,
+        32 => 0xFFFF_FFFF,
+        _ => u64::MAX,
+    }
+}
+
+/// Updates an address/counter register for the architectural operand width.
+/// 32-bit writes zero-extend, 16-bit writes preserve the upper bits.
+fn write_address_register(
+    guest: &mut dyn GuestContext,
+    register: u8,
+    value: u64,
+    bits: u8,
+) {
+    match bits {
+        16 => {
+            let current = guest.gpr(register);
+            guest.set_gpr(register, (current & !0xFFFF) | (value & 0xFFFF));
+        }
+        32 => guest.set_gpr(register, value & 0xFFFF_FFFF),
+        _ => guest.set_gpr(register, value),
+    }
+}
+
+/// True when any byte of one element at `base:index` translates into the VGA
+/// aperture. Translation only, no device side effects.
+fn linear_touches_vga(
+    view: &mut MemoryView<'_>,
+    base: u64,
+    index: u64,
+    size: u8,
+) -> bool {
+    for offset in 0..u64::from(size) {
+        let Some(linear) = base.checked_add(index).and_then(|a| a.checked_add(offset)) else {
+            continue;
+        };
+        if let Some(gpa) = view.translate_gpa(linear) {
+            if vga_aperture_offset(gpa).is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Reads one element byte-by-byte from VGA or guest physical memory.
+fn read_element_linear(
+    devices: &mut Devices,
+    view: &mut MemoryView<'_>,
+    base: u64,
+    index: u64,
+    size: u8,
+) -> Option<(u64, bool)> {
+    let mut value = 0u64;
+    let mut touched_vga = false;
+    for offset in 0..u64::from(size) {
+        let linear = base.checked_add(index)?.checked_add(offset)?;
+        let gpa = view.translate_gpa(linear)?;
+        let byte = if let Some(vga_offset) = vga_aperture_offset(gpa) {
+            touched_vga = true;
+            devices.vga.mem_read(vga_offset)
+        } else {
+            let mut byte = [0u8; 1];
+            if !view.read_physical(gpa, &mut byte) {
+                return None;
+            }
+            byte[0]
+        };
+        value |= u64::from(byte) << (8 * offset);
+    }
+    Some((value, touched_vga))
+}
+
+/// Writes one element byte-by-byte to VGA or guest physical memory.
+fn write_element_linear(
+    devices: &mut Devices,
+    view: &mut MemoryView<'_>,
+    base: u64,
+    index: u64,
+    size: u8,
+    value: u64,
+) -> Option<bool> {
+    let mut touched_vga = false;
+    for offset in 0..u64::from(size) {
+        let linear = base.checked_add(index)?.checked_add(offset)?;
+        let gpa = view.translate_gpa(linear)?;
+        let byte = ((value >> (8 * offset)) & 0xFF) as u8;
+        if let Some(vga_offset) = vga_aperture_offset(gpa) {
+            touched_vga = true;
+            devices.vga.mem_write(vga_offset, byte);
+        } else if !view.write_physical(gpa, &[byte]) {
+            return None;
+        }
+    }
+    Some(touched_vga)
+}
+
+/// Applies one decoded memory access to the VGA aperture byte-by-byte.
+///
+/// The VGA window is 8-bit: wider accesses are split into little-endian byte
+/// lanes at consecutive offsets modulo 64 KiB. Reads go through the normal
+/// register-extension path, writes use the immediate/register source.
+fn serve_vga_memory(
+    devices: &mut Devices,
+    guest: &mut dyn GuestContext,
+    access: &MemoryAccess,
+    gpa: u64,
+) -> bool {
+    if access.register_size == 0 || !matches!(access.size, 1 | 2 | 4 | 8) {
+        return false;
+    }
+    let Some(base_offset) = vga_aperture_offset(gpa) else {
+        return false;
+    };
+    if access.write {
+        let value = access
+            .immediate
+            .unwrap_or_else(|| guest.gpr(access.register));
+        for lane in 0..usize::from(access.size) {
+            let offset = base_offset.wrapping_add(lane as u32) & 0xFFFF;
+            devices.vga.mem_write(offset, (value >> (8 * lane)) as u8);
+        }
+    } else {
+        let mut value = 0u64;
+        for lane in 0..usize::from(access.size) {
+            let offset = base_offset.wrapping_add(lane as u32) & 0xFFFF;
+            let byte = devices.vga.mem_read(offset);
+            value |= u64::from(byte) << (8 * lane);
+        }
+        write_extended_register(guest, access, value);
+    }
+    true
+}
+
 impl QueueMemory for MemoryView<'_> {
     fn read_gpa(&mut self, gpa: u64, out: &mut [u8]) -> bool {
         self.read_physical(gpa, out)
@@ -712,6 +993,12 @@ pub const PCI_RNG_SLOT: u8 = 5;
 pub const PCI_BALLOON_SLOT: u8 = 6;
 /// PCI slot of the virtio vsock function (slot 7).
 pub const PCI_VSOCK_SLOT: u8 = 7;
+/// PCI slot of the virtio-gpu function (slot 8).
+pub const PCI_GPU_SLOT: u8 = 8;
+/// PCI slot of the virtio-input keyboard function (slot 9).
+pub const PCI_INPUT_KEYBOARD_SLOT: u8 = 9;
+/// PCI slot of the virtio-input tablet function (slot 10).
+pub const PCI_INPUT_TABLET_SLOT: u8 = 10;
 
 /// Device model owned by a world: the chipset devices shared by all its
 /// vCPUs. The local APIC is per-vCPU and lives in the vCPU slot; the exit
@@ -732,6 +1019,8 @@ pub struct Devices {
     pub keyboard: KeyboardController,
     /// VGA register file and status port (0x3B0..=0x3DF).
     pub vga: Vga,
+    /// Bochs VBE DISPI register file (ports 0x1CE/0x1CF) and fixed LFB.
+    pub vbe: Vbe,
     /// 8237 DMA controller register files (0x00..=0x0F, 0x81..=0x8F, 0xC0..=0xDF).
     pub dma: Dma,
     /// 82077AA floppy controller and its 1.44 MiB drive.
@@ -761,6 +1050,12 @@ pub struct Devices {
     pub balloon: VirtioBalloon,
     /// Virtio vsock device (MMIO transport page).
     pub vsock: VirtioVsock,
+    /// Virtio-gpu 2D device (MMIO transport page, also exposed on PCI).
+    pub virtio_gpu: VirtioGpu,
+    /// Virtio-input keyboard personality (MMIO transport, also on PCI).
+    pub virtio_keyboard: VirtioInput,
+    /// Virtio-input tablet personality (MMIO transport, also on PCI).
+    pub virtio_tablet: VirtioInput,
     /// Deliver ISA interrupt lines to the 8259 pair only.
     ///
     /// A PC firmware (SeaBIOS, a DOS ROM) installs its `INT 08h`/`INT 0Eh`
@@ -812,6 +1107,9 @@ impl Devices {
         ioapic.set_pin(RNG_IRQ_LINE, RNG_IRQ_VECTOR, false);
         ioapic.set_pin(BALLOON_IRQ_LINE, BALLOON_IRQ_VECTOR, false);
         ioapic.set_pin(VSOCK_IRQ_LINE, VSOCK_IRQ_VECTOR, false);
+        ioapic.set_pin(GPU_IRQ_LINE, GPU_IRQ_VECTOR, false);
+        ioapic.set_pin(INPUT_KEYBOARD_IRQ_LINE, INPUT_KEYBOARD_IRQ_VECTOR, false);
+        ioapic.set_pin(INPUT_TABLET_IRQ_LINE, INPUT_TABLET_IRQ_VECTOR, false);
         // Device interrupt lines are level-triggered (virtio asserts until the
         // guest acknowledges the interrupt status): model the trigger mode so
         // the remote-IRR/EOI path is exercised.
@@ -821,6 +1119,21 @@ impl Devices {
         ioapic.set_pin_mode(RNG_IRQ_LINE, RNG_IRQ_VECTOR, false, true, false);
         ioapic.set_pin_mode(BALLOON_IRQ_LINE, BALLOON_IRQ_VECTOR, false, true, false);
         ioapic.set_pin_mode(VSOCK_IRQ_LINE, VSOCK_IRQ_VECTOR, false, true, false);
+        ioapic.set_pin_mode(GPU_IRQ_LINE, GPU_IRQ_VECTOR, false, true, false);
+        ioapic.set_pin_mode(
+            INPUT_KEYBOARD_IRQ_LINE,
+            INPUT_KEYBOARD_IRQ_VECTOR,
+            false,
+            true,
+            false,
+        );
+        ioapic.set_pin_mode(
+            INPUT_TABLET_IRQ_LINE,
+            INPUT_TABLET_IRQ_VECTOR,
+            false,
+            true,
+            false,
+        );
         // Legacy devices, on the global system interrupts the MADT advertises
         // (IRQ0 -> GSI2 for the 8254 cascade, IRQ4 serial, IRQ8 RTC). A guest
         // that does not reprogram the redirection table still receives them;
@@ -852,6 +1165,7 @@ impl Devices {
             uart: Uart::new(),
             keyboard: KeyboardController::new(),
             vga: Vga::new(),
+            vbe: Vbe::new(),
             dma: Dma::new(),
             fdc: FloppyController::new(),
             system: SystemControl::new(),
@@ -867,130 +1181,264 @@ impl Devices {
             rng: VirtioRng::new(),
             balloon: VirtioBalloon::new(),
             vsock: VirtioVsock::new(),
+            virtio_gpu: VirtioGpu::new(),
+            virtio_keyboard: VirtioInput::new_keyboard(),
+            virtio_tablet: VirtioInput::new_tablet(),
             legacy_pic: false,
             legacy_irq_grace: 0,
         }
     }
 
-    /// Serialises the mutable device state into one opaque blob for
-    /// snapshot/migration.
-    pub fn snapshot_state(&self) -> Vec<u8> {
-        let disk = self.blk.disk();
-        let extras = [
-            self.blk.snapshot_state(),
-            self.rng.snapshot_state(),
-            self.balloon.snapshot_state(),
-            self.console.snapshot_state(),
-            self.net.snapshot_state(),
-            self.vsock.snapshot_state(),
-            self.hpet.snapshot_state(),
-            self.rtc.snapshot_state(),
-            self.pic.snapshot_state(),
-            self.pit.snapshot_state(),
-            self.uart.snapshot_state(),
-            self.vga.snapshot_state(),
-            self.keyboard.snapshot_state(),
-            self.fdc.snapshot_state(),
-            self.fw_cfg.snapshot_state(),
-            self.ioapic.snapshot_state(),
-            self.pci.snapshot_state(),
-        ];
-        let mut capacity = 12 + disk.len() + 4;
-        for extra in &extras {
-            capacity += 4 + extra.len();
-        }
-        let mut out = Vec::with_capacity(capacity);
-        out.extend_from_slice(b"S9DEVS4\0");
-        out.extend_from_slice(&(disk.len() as u32).to_le_bytes());
-        out.extend_from_slice(disk);
-        out.extend_from_slice(&(extras.len() as u32).to_le_bytes());
-        for extra in &extras {
-            out.extend_from_slice(&(extra.len() as u32).to_le_bytes());
-            out.extend_from_slice(extra);
-        }
-        out
+    /// Registers the virtio-gpu and virtio-input PCI functions.
+    ///
+    /// Kept separate from [`Self::new`] because the host snapshot tests pin the
+    /// legacy six-function inventory of a bare `Devices::new()`; [`Machine::new`]
+    /// calls this so world machines expose the display/input PCI functions.
+    ///
+    /// [`Machine::new`]: super::machine::Machine::new
+    pub fn add_display_pci(&mut self) {
+        let _ = self.pci.add_virtio(PCI_GPU_SLOT, pci::virtio_device_type::GPU);
+        let _ = self.pci.add_virtio(
+            PCI_INPUT_KEYBOARD_SLOT,
+            pci::virtio_device_type::INPUT,
+        );
+        let _ = self.pci.add_virtio(
+            PCI_INPUT_TABLET_SLOT,
+            pci::virtio_device_type::INPUT,
+        );
     }
 
-    /// Splits a blob produced by [`Self::snapshot_state`] into its disk image and
-/// device slices without touching any device.
-fn parse_snapshot<'a>(bytes: &'a [u8], disk_len: usize) -> Option<(&'a [u8], [&'a [u8]; 17])> {
-    if bytes.len() < 8 + 4 || &bytes[..8] != b"S9DEVS4\0" {
-        return None;
+    /// Serialises the mutable device state (block disk, RNG generator, balloon
+/// page set, legacy peripherals and display/input models) into one opaque
+/// blob for snapshot/migration.
+///
+/// `S9DEVS4` layout: magic `S9DEVS4\0` (8 bytes), length-prefixed blobs for
+/// block, RNG and balloon (each carrying its transport, queues, cursors and
+/// business state), then extra slice count (u32, 18) and length-prefixed
+/// slices: console, net, vsock, hpet, rtc, pic, pit, uart, vga, keyboard,
+/// fdc, fw_cfg, ioapic, pci, vbe, virtio-gpu, virtio-keyboard, virtio-tablet.
+pub fn snapshot_state(&self) -> Vec<u8> {
+    let blobs = [
+        self.blk.snapshot_state(),
+        self.rng.snapshot_state(),
+        self.balloon.snapshot_state(),
+    ];
+    let extras = [
+        self.console.snapshot_state(),
+        self.net.snapshot_state(),
+        self.vsock.snapshot_state(),
+        self.hpet.snapshot_state(),
+        self.rtc.snapshot_state(),
+        self.pic.snapshot_state(),
+        self.pit.snapshot_state(),
+        self.uart.snapshot_state(),
+        self.vga.snapshot_state(),
+        self.keyboard.snapshot_state(),
+        self.fdc.snapshot_state(),
+        self.fw_cfg.snapshot_state(),
+        self.ioapic.snapshot_state(),
+        self.pci.snapshot_state(),
+        self.vbe.snapshot_state(),
+        self.virtio_gpu.snapshot_state(),
+        self.virtio_keyboard.snapshot_state(),
+        self.virtio_tablet.snapshot_state(),
+    ];
+    let mut capacity = 8 + 4 + 4;
+    for blob in &blobs {
+        capacity += 4 + blob.len();
     }
-    let encoded_disk_len = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
-    if encoded_disk_len != disk_len {
-        return None;
+    for extra in &extras {
+        capacity += 4 + extra.len();
     }
-    let mut cursor = 12usize;
-    let disk_end = cursor.checked_add(disk_len)?;
-    if disk_end + 4 > bytes.len() {
-        return None;
+    let mut out = Vec::with_capacity(capacity);
+    out.extend_from_slice(b"S9DEVS4\0");
+    for blob in &blobs {
+        out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        out.extend_from_slice(blob);
     }
-    let disk = &bytes[cursor..disk_end];
-    cursor = disk_end;
-    let extra_count = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().ok()?) as usize;
-    cursor += 4;
-    if extra_count != 17 {
-        return None;
+    out.extend_from_slice(&(extras.len() as u32).to_le_bytes());
+    for extra in &extras {
+        out.extend_from_slice(&(extra.len() as u32).to_le_bytes());
+        out.extend_from_slice(extra);
     }
-    let mut slices: [&[u8]; 17] = [&[]; 17];
-    for slot in &mut slices {
-        if cursor + 4 > bytes.len() {
-            return None;
-        }
-        let len = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().ok()?) as usize;
-        cursor += 4;
-        let end = cursor.checked_add(len)?;
-        if end > bytes.len() {
-            return None;
-        }
-        *slot = &bytes[cursor..end];
-        cursor = end;
-    }
-    if cursor != bytes.len() {
-        return None;
-    }
-    Some((disk, slices))
-}
-
-/// Applies already-framed device slices to every device model.
-fn apply_slices(&mut self, slices: &[&[u8]; 17]) -> bool {
-    self.blk.restore_state(slices[0])
-        && self.rng.restore_state(slices[1])
-        && self.balloon.restore_state(slices[2])
-        && self.console.restore_state(slices[3])
-        && self.net.restore_state(slices[4])
-        && self.vsock.restore_state(slices[5])
-        && self.hpet.restore_state(slices[6])
-        && self.rtc.restore_state(slices[7])
-        && self.pic.restore_state(slices[8])
-        && self.pit.restore_state(slices[9])
-        && self.uart.restore_state(slices[10])
-        && self.vga.restore_state(slices[11])
-        && self.keyboard.restore_state(slices[12])
-        && self.fdc.restore_state(slices[13])
-        && self.fw_cfg.restore_state(slices[14])
-        && self.ioapic.restore_state(slices[15])
-        && self.pci.restore_state(slices[16])
+    out
 }
 
 /// Restores a blob produced by [`Self::snapshot_state`].
+///
+/// Accepts `S9DEVS4` (three device blobs + 18 extra slices) and the legacy
+/// `S9DEVS3` format (inline disk/RNG/PFN fields + 14 slices): a legacy blob
+/// restores the legacy devices and resets the newer display/input models to
+/// their defaults.
 pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
-    let disk_len = self.blk.disk().len();
-    let Some((disk, slices)) = Self::parse_snapshot(bytes, disk_len) else {
+        if bytes.len() < 8 {
+            return false;
+        }
+        let backup = self.snapshot_state();
+        let restored = match &bytes[..8] {
+            b"S9DEVS4\0" => self.restore_s9devs4(&bytes[8..]),
+            b"S9DEVS3\0" => self.restore_s9devs3(&bytes[8..]),
+            _ => false,
+        };
+        if !restored {
+            // Roll back any device already overwritten by a partial restore.
+            let _ = self.restore_s9devs4(&backup[8..]);
+        }
+        restored
+    }
+
+fn restore_s9devs4(&mut self, bytes: &[u8]) -> bool {
+    let mut cursor = 0usize;
+    let Some(blk_blob) = Self::read_snapshot_blob(bytes, &mut cursor) else {
         return false;
     };
-    let backup = self.snapshot_state();
-    let Some((_, original)) = Self::parse_snapshot(&backup, disk_len) else {
+    let Some(rng_blob) = Self::read_snapshot_blob(bytes, &mut cursor) else {
         return false;
     };
-    if !self.apply_slices(&slices) {
-        // Undo devices already written by the failed restore.
-        let _ = self.apply_slices(&original);
+    let Some(balloon_blob) = Self::read_snapshot_blob(bytes, &mut cursor) else {
+        return false;
+    };
+    let Some(extra_count) = Self::read_snapshot_u32(bytes, &mut cursor) else {
+        return false;
+    };
+    if extra_count != 18 {
         return false;
     }
+    let mut slices: [&[u8]; 18] = [&[]; 18];
+    for slot in &mut slices {
+        let Some(slice) = Self::read_snapshot_blob(bytes, &mut cursor) else {
+            return false;
+        };
+        *slot = slice;
+    }
+    if cursor != bytes.len() {
+        return false;
+    }
+    if !self.console.restore_state(slices[0])
+        || !self.net.restore_state(slices[1])
+        || !self.vsock.restore_state(slices[2])
+        || !self.hpet.restore_state(slices[3])
+        || !self.rtc.restore_state(slices[4])
+        || !self.pic.restore_state(slices[5])
+        || !self.pit.restore_state(slices[6])
+        || !self.uart.restore_state(slices[7])
+        || !self.vga.restore_state(slices[8])
+        || !self.keyboard.restore_state(slices[9])
+        || !self.fdc.restore_state(slices[10])
+        || !self.fw_cfg.restore_state(slices[11])
+        || !self.ioapic.restore_state(slices[12])
+        || !self.pci.restore_state(slices[13])
+        || !self.vbe.restore_state(slices[14])
+        || !self.virtio_gpu.restore_state(slices[15])
+        || !self.virtio_keyboard.restore_state(slices[16])
+        || !self.virtio_tablet.restore_state(slices[17])
+    {
+        return false;
+    }
+    self.blk.restore_state(blk_blob)
+        && self.rng.restore_state(rng_blob)
+        && self.balloon.restore_state(balloon_blob)
+}
+
+fn restore_s9devs3(&mut self, bytes: &[u8]) -> bool {
+    if bytes.len() < 1 + 4 {
+        return false;
+    }
+    let read_only = bytes[0] != 0;
+    let disk_len = u32::from_le_bytes(bytes[1..5].try_into().unwrap_or([0; 4])) as usize;
+    let mut cursor = 5usize;
+    let Some(disk_end) = cursor.checked_add(disk_len) else {
+        return false;
+    };
+    if disk_end > bytes.len() || disk_len != self.blk.disk().len() {
+        return false;
+    }
+    let disk = &bytes[cursor..disk_end];
+    cursor = disk_end;
+    if bytes.len() < cursor + 8 + 4 + 8 + 4 {
+        return false;
+    }
+    let rng_state = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+    cursor += 8;
+    let rng_completed =
+        u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4]));
+    cursor += 4;
+    let rng_bytes = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+    cursor += 8;
+    let pfn_count =
+        u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
+    cursor += 4;
+    let Some(pfn_end) = cursor.checked_add(pfn_count.saturating_mul(4)) else {
+        return false;
+    };
+    if pfn_end + 4 > bytes.len() || pfn_count > super::virtio_balloon::MAX_BALLOONED_PFNS {
+        return false;
+    }
+    let mut pfns = Vec::with_capacity(pfn_count);
+    for index in 0..pfn_count {
+        let start = cursor + index * 4;
+        pfns.push(u32::from_le_bytes(
+            bytes[start..start + 4].try_into().unwrap_or([0; 4]),
+        ));
+    }
+    cursor = pfn_end;
+    let extra_count =
+        u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
+    cursor += 4;
+    if extra_count != 14 {
+        return false;
+    }
+    let mut slices: [&[u8]; 14] = [&[]; 14];
+    for slot in &mut slices {
+        let Some(slice) = Self::read_snapshot_blob(bytes, &mut cursor) else {
+            return false;
+        };
+        *slot = slice;
+    }
+    if cursor != bytes.len() {
+        return false;
+    }
+    if !self.console.restore_state(slices[0])
+        || !self.net.restore_state(slices[1])
+        || !self.vsock.restore_state(slices[2])
+        || !self.hpet.restore_state(slices[3])
+        || !self.rtc.restore_state(slices[4])
+        || !self.pic.restore_state(slices[5])
+        || !self.pit.restore_state(slices[6])
+        || !self.uart.restore_state(slices[7])
+        || !self.vga.restore_state(slices[8])
+        || !self.keyboard.restore_state(slices[9])
+        || !self.fdc.restore_state(slices[10])
+        || !self.fw_cfg.restore_state(slices[11])
+        || !self.ioapic.restore_state(slices[12])
+        || !self.pci.restore_state(slices[13])
+    {
+        return false;
+    }
+    self.vbe = Vbe::new();
+    self.virtio_gpu = VirtioGpu::new();
+    self.virtio_keyboard = VirtioInput::new_keyboard();
+    self.virtio_tablet = VirtioInput::new_tablet();
+    self.blk.set_read_only(read_only);
     self.blk.restore_disk(disk);
+    self.rng.restore_generator(rng_state, rng_completed, rng_bytes);
+    self.balloon.restore_ballooned(&pfns);
     true
+}
+
+fn read_snapshot_u32(bytes: &[u8], cursor: &mut usize) -> Option<u32> {
+    let end = cursor.checked_add(4)?;
+    let value = u32::from_le_bytes(bytes.get(*cursor..end)?.try_into().ok()?);
+    *cursor = end;
+    Some(value)
+}
+
+fn read_snapshot_blob<'a>(bytes: &'a [u8], cursor: &mut usize) -> Option<&'a [u8]> {
+    let len = Self::read_snapshot_u32(bytes, cursor)? as usize;
+    let end = cursor.checked_add(len)?;
+    let slice = bytes.get(*cursor..end)?;
+    *cursor = end;
+    Some(slice)
 }
 
 /// Loads the floppy image the controller serves.
@@ -1063,7 +1511,7 @@ pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
     /// is injected into `current_apic`. An invalid current index leaves the PIC
     /// request pending for the next valid vCPU instead of panicking.
     /// Level of every emulated device interrupt line.
-    fn interrupt_line_states(&self) -> [(usize, bool); 9] {
+    fn interrupt_line_states(&self) -> [(usize, bool); 13] {
         [
             (CONSOLE_IRQ_LINE, self.console.interrupt_status() != 0),
             (BLK_IRQ_LINE, self.blk.interrupt_status() != 0),
@@ -1071,9 +1519,19 @@ pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
             (RNG_IRQ_LINE, self.rng.interrupt_status() != 0),
             (BALLOON_IRQ_LINE, self.balloon.interrupt_status() != 0),
             (VSOCK_IRQ_LINE, self.vsock.interrupt_status() != 0),
+            (GPU_IRQ_LINE, self.virtio_gpu.interrupt_status() != 0),
+            (
+                INPUT_KEYBOARD_IRQ_LINE,
+                self.virtio_keyboard.interrupt_status() != 0,
+            ),
+            (
+                INPUT_TABLET_IRQ_LINE,
+                self.virtio_tablet.interrupt_status() != 0,
+            ),
             (HPET_IRQ_LINE, self.hpet.irq_asserted()),
             (isa_gsi(uart::IRQ_LINE), self.uart.irq_asserted()),
             (isa_gsi(rtc::IRQ_LINE), self.rtc.irq_asserted()),
+            (isa_gsi(12), self.keyboard.mouse_irq_pending()),
         ]
     }
 
@@ -1143,6 +1601,8 @@ pub enum PortKind {
     Keyboard,
     /// VGA register file.
     Vga,
+    /// Bochs VBE DISPI index/data ports.
+    Vbe,
     /// 8237 DMA controller pair.
     Dma,
     /// 82077 floppy controller.
@@ -1169,6 +1629,7 @@ pub const fn port_kind(port: u16) -> Option<PortKind> {
         0x60 | 0x64 => Some(PortKind::Keyboard),
         // 0x3B0..=0x3BF (mono) and 0x3C0..=0x3DF (colour) are adjacent.
         0x3B0..=0x3DF => Some(PortKind::Vga),
+        0x1CE | 0x1CF => Some(PortKind::Vbe),
         0x00..=0x0F | 0x81..=0x8F | 0xC0..=0xDF => Some(PortKind::Dma),
         0x3F0..=0x3F5 | 0x3F7 => Some(PortKind::Fdc),
         // `0xCF9` is inside the PCI window below: it must be matched first.
@@ -1365,6 +1826,18 @@ fn handle_cr_exit(
 /// billions of iterations would stall the host inside a single exit (the run
 /// loop only regains control between instructions).
 const MAX_STRING_IO_ELEMENTS: u64 = 1 << 20;
+
+/// Base of the legacy VGA 64 KiB aperture (`A0000-AFFFF`).
+pub const VGA_APERTURE_BASE: u64 = 0xA0000;
+/// Length of the legacy VGA 64 KiB aperture (`A0000-AFFFF`).
+pub const VGA_APERTURE_LEN: u64 = 0x10000;
+/// Maximum string elements replayed per exit.
+///
+/// A guest `REP` loop touching the VGA window is restarted on the next exit
+/// when this budget is exhausted with `RCX != 0`, so a huge count cannot
+/// monopolise the host inside one exit (at most 1024 elements / 8 KiB of
+/// qwords per exit).
+pub const MAX_STRING_ITERATIONS: u64 = 1024;
 
 /// Handles an I/O instruction exit (`IN`/`OUT`).
 fn handle_port_exit(
@@ -1880,6 +2353,20 @@ fn serve_port(
         }
         return true;
     }
+    if kind == PortKind::Vbe {
+        // Bochs DISPI is word-wide; accept byte accesses too for old probes.
+        if !matches!(access.size, 1 | 2) {
+            return false;
+        }
+        if access.write {
+            let value = (guest.gpr(access.register) & 0xFFFF) as u16;
+            devices.vbe.port_out(access.port, value);
+        } else {
+            let value = devices.vbe.port_in(access.port);
+            write_register(guest, access.register, access.size, u64::from(value));
+        }
+        return true;
+    }
     if kind == PortKind::Vga {
         // VGA registers are byte-wide.
         if access.size != 1 {
@@ -2214,8 +2701,18 @@ fn handle_mmio_exit(
     if (qualification >> 2) & 0x1 != 0 {
         return Ok(false);
     }
-    let Decoded::Memory(access) = view.fetch(guest)? else {
-        return Ok(false);
+    let access = match view.fetch(guest)? {
+        Decoded::Memory(access) => access,
+        Decoded::String(access) => {
+            if vga_aperture_offset(address).is_none() {
+                return Ok(false);
+            }
+            if !execute_string_memory(devices, view, guest, &access) {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        _ => return Ok(false),
     };
     // CMP/TEST probes need architectural flag updates. They are deliberately
     // left to policy rather than performing a device read with wrong flags.
@@ -2233,6 +2730,13 @@ fn handle_mmio_exit(
     }
     gpa.checked_add(u64::from(access.size))
         .ok_or(EmuError::Unmapped)?;
+    if vga_aperture_offset(gpa).is_some() {
+        if !serve_vga_memory(devices, guest, &access, gpa) {
+            return Ok(false);
+        }
+        guest.set_rip(access.next_rip);
+        return Ok(true);
+    }
     let Some(page) = device_page(gpa) else {
         // A PCI function BAR is not a fixed device page: resolve the translated
         // guest-physical address through the bridge's live placement map.
@@ -2311,6 +2815,9 @@ enum PciVirtioTarget {
     Rng,
     Balloon,
     Vsock,
+    Gpu,
+    InputKeyboard,
+    InputTablet,
 }
 
 fn pci_virtio_target(slot: u8) -> Option<PciVirtioTarget> {
@@ -2321,6 +2828,9 @@ fn pci_virtio_target(slot: u8) -> Option<PciVirtioTarget> {
         PCI_RNG_SLOT => Some(PciVirtioTarget::Rng),
         PCI_BALLOON_SLOT => Some(PciVirtioTarget::Balloon),
         PCI_VSOCK_SLOT => Some(PciVirtioTarget::Vsock),
+        PCI_GPU_SLOT => Some(PciVirtioTarget::Gpu),
+        PCI_INPUT_KEYBOARD_SLOT => Some(PciVirtioTarget::InputKeyboard),
+        PCI_INPUT_TABLET_SLOT => Some(PciVirtioTarget::InputTablet),
         _ => None,
     }
 }
@@ -2340,6 +2850,13 @@ fn pci_virtio_reg_write<M: QueueMemory + ?Sized>(
         PciVirtioTarget::Rng => devices.rng.write(offset, value, memory),
         PciVirtioTarget::Balloon => devices.balloon.write(offset, value, memory),
         PciVirtioTarget::Vsock => devices.vsock.write(offset, value, memory),
+        PciVirtioTarget::Gpu => devices.virtio_gpu.write(offset, value, memory),
+        PciVirtioTarget::InputKeyboard => {
+            devices.virtio_keyboard.write(offset, value, memory)
+        }
+        PciVirtioTarget::InputTablet => {
+            devices.virtio_tablet.write(offset, value, memory)
+        }
     }
 }
 
@@ -2351,6 +2868,9 @@ fn pci_virtio_irq_status(devices: &Devices, target: PciVirtioTarget) -> u32 {
         PciVirtioTarget::Rng => devices.rng.interrupt_status(),
         PciVirtioTarget::Balloon => devices.balloon.interrupt_status(),
         PciVirtioTarget::Vsock => devices.vsock.interrupt_status(),
+        PciVirtioTarget::Gpu => devices.virtio_gpu.interrupt_status(),
+        PciVirtioTarget::InputKeyboard => devices.virtio_keyboard.interrupt_status(),
+        PciVirtioTarget::InputTablet => devices.virtio_tablet.interrupt_status(),
     }
 }
 
@@ -2473,6 +2993,12 @@ pub enum DevicePage {
     Balloon,
     /// Virtio vsock transport page.
     Vsock,
+    /// Virtio-gpu transport page.
+    Gpu,
+    /// Virtio-input keyboard transport page.
+    InputKeyboard,
+    /// Virtio-input tablet transport page.
+    InputTablet,
     /// High-precision event timer page.
     Hpet,
 }
@@ -2496,6 +3022,12 @@ pub fn device_page(address: u64) -> Option<DevicePage> {
         Some(DevicePage::Balloon)
     } else if page == VSOCK_BASE {
         Some(DevicePage::Vsock)
+    } else if page == GPU_BASE {
+        Some(DevicePage::Gpu)
+    } else if page == INPUT_KEYBOARD_BASE {
+        Some(DevicePage::InputKeyboard)
+    } else if page == INPUT_TABLET_BASE {
+        Some(DevicePage::InputTablet)
     } else if page == hpet::BASE_GPA {
         Some(DevicePage::Hpet)
     } else {
@@ -2696,6 +3228,9 @@ fn read_mmio(devices: &Devices, apic: &LocalApic, page: DevicePage, offset: usiz
         DevicePage::Rng => devices.rng.read(offset as u32),
         DevicePage::Balloon => devices.balloon.read(offset as u32),
         DevicePage::Vsock => devices.vsock.read(offset as u32),
+        DevicePage::Gpu => devices.virtio_gpu.read(offset as u32),
+        DevicePage::InputKeyboard => devices.virtio_keyboard.read(offset as u32),
+        DevicePage::InputTablet => devices.virtio_tablet.read(offset as u32),
         // The HPET has 32/64-bit registers and is served before this path.
         DevicePage::Hpet => 0,
     }
@@ -2767,6 +3302,21 @@ fn write_mmio(
             devices.vsock.write(offset as u32, value, view);
             let asserted = devices.vsock.interrupt_status() != 0;
             set_device_line(devices, apic, VSOCK_IRQ_LINE, asserted);
+        }
+        DevicePage::Gpu => {
+            devices.virtio_gpu.write(offset as u32, value, view);
+            let asserted = devices.virtio_gpu.interrupt_status() != 0;
+            set_device_line(devices, apic, GPU_IRQ_LINE, asserted);
+        }
+        DevicePage::InputKeyboard => {
+            devices.virtio_keyboard.write(offset as u32, value, view);
+            let asserted = devices.virtio_keyboard.interrupt_status() != 0;
+            set_device_line(devices, apic, INPUT_KEYBOARD_IRQ_LINE, asserted);
+        }
+        DevicePage::InputTablet => {
+            devices.virtio_tablet.write(offset as u32, value, view);
+            let asserted = devices.virtio_tablet.interrupt_status() != 0;
+            set_device_line(devices, apic, INPUT_TABLET_IRQ_LINE, asserted);
         }
         // The HPET has 32/64-bit registers and is served before this path.
         DevicePage::Hpet => {}

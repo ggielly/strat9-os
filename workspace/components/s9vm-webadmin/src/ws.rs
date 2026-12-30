@@ -68,6 +68,17 @@ pub enum HandshakeError {
 /// fit in `u64` (leading zeros accepted). Queries, extra segments and trailing
 /// slashes are rejected.
 pub fn ws_console_id(first_line: &str) -> Option<u64> {
+    ws_id_for_suffix(first_line, "/console/ws")
+}
+
+/// Extracts the VM id from an exact `GET /api/vms/<id>/display/ws HTTP/1.1`.
+///
+/// The id follows the same strict decimal rules as [`ws_console_id`].
+pub fn ws_display_id(first_line: &str) -> Option<u64> {
+    ws_id_for_suffix(first_line, "/display/ws")
+}
+
+fn ws_id_for_suffix(first_line: &str, suffix: &str) -> Option<u64> {
     let mut parts = first_line.split(' ');
     let method = parts.next()?;
     let target = parts.next()?;
@@ -75,9 +86,7 @@ pub fn ws_console_id(first_line: &str) -> Option<u64> {
     if parts.next().is_some() || method != "GET" || version != "HTTP/1.1" {
         return None;
     }
-    let middle = target
-        .strip_prefix("/api/vms/")?
-        .strip_suffix("/console/ws")?;
+    let middle = target.strip_prefix("/api/vms/")?.strip_suffix(suffix)?;
     if middle.is_empty() || !middle.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -335,7 +344,7 @@ pub fn websocket_accept(request_head: &[u8]) -> Result<String, HandshakeError> {
     if parts.next().is_some() || method != "GET" || http_version != "HTTP/1.1" {
         return Err(HandshakeError::BadRequestLine);
     }
-    if ws_console_id(line).is_none() {
+    if ws_console_id(line).is_none() && ws_display_id(line).is_none() {
         return Err(HandshakeError::BadRequest);
     }
     match connection {
@@ -980,6 +989,59 @@ mod tests {
         ] {
             assert_eq!(ws_console_id(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn ws_display_id_strict_and_handshake() {
+        assert_eq!(
+            ws_display_id("GET /api/vms/7/display/ws HTTP/1.1"),
+            Some(7)
+        );
+        assert_eq!(
+            ws_display_id("GET /api/vms/007/display/ws HTTP/1.1"),
+            Some(7)
+        );
+        for bad in [
+            "GET /api/vms/18446744073709551616/display/ws HTTP/1.1",
+            "GET /api/vms//display/ws HTTP/1.1",
+            "GET /api/vms/abc/display/ws HTTP/1.1",
+            "GET /api/vms/+1/display/ws HTTP/1.1",
+            "GET /api/vms/-1/display/ws HTTP/1.1",
+            "GET /api/vms/%31/display/ws HTTP/1.1",
+            "GET /api/vms/1/display/ws?x=1 HTTP/1.1",
+            "GET /api/vms/1/display/ws/ HTTP/1.1",
+            "GET /api/vms/1/display HTTP/1.1",
+            "GET /api/vms/1/display/ws/extra HTTP/1.1",
+            "POST /api/vms/1/display/ws HTTP/1.1",
+            "GET /api/vms/1/display/ws HTTP/1.0",
+            "GET /api/vms/1/Display/ws HTTP/1.1",
+        ] {
+            assert_eq!(ws_display_id(bad), None, "{bad}");
+        }
+        let display = request(&[
+            "GET /api/vms/7/display/ws HTTP/1.1",
+            "Host: 10.0.0.1:8081",
+            "Upgrade: websocket",
+            "Connection: keep-alive, Upgrade",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            "Sec-WebSocket-Version: 13",
+        ]);
+        assert_eq!(
+            websocket_accept(display.as_bytes()),
+            Ok(String::from("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+        );
+        assert_eq!(
+            websocket_accept(valid_request().as_bytes()),
+            Ok(String::from("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+        );
+        let other = request(&[
+            "GET /api/vms/7/display/ws/x HTTP/1.1",
+            "Connection: Upgrade",
+            "Upgrade: websocket",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            "Sec-WebSocket-Version: 13",
+        ]);
+        assert_eq!(websocket_accept(other.as_bytes()), Err(HandshakeError::BadRequest));
     }
 
     #[test]

@@ -66,10 +66,18 @@
 //! memory for the first 4 MiB, `CR3 = 0`, and the debug-port protocol `G`,
 //! `M`, `A` followed by `hlt`.
 //!
+//! Scope note: v1 targets x86 BIOS guests (OS text/VBE console) and phase 4
+//! adds graphical Linux with virtio devices, including a staged disk larger
+//! than 16 MiB provisioned in chunks; Windows, UEFI and OVMF are out of scope
+//! for v1.
+//!
 //! Boot sequence (all through the syscall surface):
 //!
-//! 1. read `/initfs/s9vm-guest` (≤ 1 MiB) into a static buffer; if the file is
-//!    missing the built-in demo above runs instead (logged explicitly);
+//! 1. read `/initfs/s9vm-guest` (≤ 16 MiB) into a static buffer; if the file is
+//!    missing the built-in demo above runs instead (logged explicitly). A Linux
+//!    `bzImage` (detected by `"HdrS"` at `0x202` / boot flag `0xAA55`) takes
+//!    the 64-bit boot-protocol path (`SYS_VMM_LOAD_LINUX` 612) instead of the
+//!    ELF loader;
 //! 2. `SYS_VMM_CREATE "guest"` then `SYS_VMM_CREATE_VCPU` (APIC id 0);
 //! 3. `SYS_VMM_SET_CMDLINE` with the command line
 //!    `console=ttyS0 root=/dev/vda rw init=/init s9vm.guest=1 s9vm.initrd=1
@@ -94,10 +102,14 @@
 //!    are published to the guest by the boot-parameter block;
 //! 7. `SYS_VMM_MAP_MEM` one page at GPA `0x8000` for the boot parameters and
 //!    `SYS_VMM_ACPI` at `0x000E_0000` (needs the vCPU and mapped memory);
-//! 8. `SYS_VMM_LOAD_DISK` provisions the world virtio-blk device with
-//!    `/initfs/s9vm-disk` when staged, otherwise a 4 KiB built-in image whose
-//!    first sector carries the `S9VMDISK` label contract (magic at offset 0,
-//!    version, sector size, sector count, image length, `0x55AA` signature);
+//! 8. The world virtio-blk device is provisioned: a staged
+//!    `/initfs/s9vm-disk` is streamed in 64 KiB chunks through
+//!    `SYS_VMM_DISK_BEGIN` (608) and `SYS_VMM_DISK_WRITE` (609), so disks
+//!    larger than the 16 MiB single-call `SYS_VMM_LOAD_DISK` bound work (up to
+//!    `VMM_DISK_MAX_CHUNKED_BYTES`); otherwise a 4 KiB built-in image is loaded
+//!    through `SYS_VMM_LOAD_DISK` (593) whose first sector carries the
+//!    `S9VMDISK` label contract (magic at offset 0, version, sector size,
+//!    sector count, image length, `0x55AA` signature);
 //! 9. `SYS_VMM_BOOT_PARAMS` at `0x8000` (published after
 //!    ACPI/cmdline/modules/disk, so the RSDP, command line, module ranges and
 //!    block-device content are final);
@@ -152,16 +164,20 @@
 //! `..`). The daemon never accepts a path: it builds the fixed read-only path
 //! `/initfs/s9vm-image-<name>` in a stack buffer. An empty name keeps the
 //! built-in demo/spin guest. The file is read through the bounded `/initfs`
-//! helper (≤ 1 MiB, short-read retry, oversized rejected).
+//! helper (≤ 16 MiB, short-read retry, oversized rejected).
 //!
-//! File images must be ELF64 little-endian x86-64 `ET_EXEC` or `ET_DYN` with
-//! `PT_LOAD` segments and an executable entry point. `ET_EXEC` is loaded at
-//! its linked page-aligned minimum `PT_LOAD` virtual address; `ET_DYN` is
-//! loaded at guest-physical `0x100000`. The guest is entered in long mode
-//! (`CR3 = 0`, `RIP = entry`, `RSP = 0`, `RDI = 0`). Identity page tables
-//! covering GPA 0..4 MiB are loaded at GPA 0 unless the image spans
-//! `0..0x3000` itself (self-contained page tables). Linux `bzImage` is
-//! rejected because the kernel loader is ELF-only.
+//! File images must be either an ELF64 little-endian x86-64 `ET_EXEC`/`ET_DYN`
+//! image (`PT_LOAD` segments, executable entry) or a Linux `bzImage` (64-bit
+//! boot protocol, detected by `"HdrS"` at `0x202` and boot flag `0xAA55`).
+//! For ELF: `ET_EXEC` is loaded at its linked page-aligned minimum `PT_LOAD`
+//! virtual address; `ET_DYN` is loaded at guest-physical `0x100000`. The guest
+//! is entered in long mode (`CR3 = 0`, `RIP = entry`, `RSP = 0`, `RDI = 0`);
+//! identity page tables covering GPA 0..4 MiB are loaded at GPA 0 unless the
+//! image spans `0..0x3000` itself. For `bzImage`: `SYS_VMM_LOAD_LINUX` (612)
+//! maps the boot objects, the kernel window and the optional staged initrd and
+//! returns the 64-bit entry contract (`RIP = entry`, `RSP = stack_top`,
+//! `RSI = boot_params_gpa`, `CR3 = cr3`, `CS = 0x10`, `DS/ES/SS = 0x18`) with
+//! the Linux command line `console=ttyS0 root=/dev/vda rw s9vm.guest=1`.
 //!
 //! Failures leave no mappings and release the vCPU, returning the slot to
 //! `CREATED` so the same world id can be started again. Missing files return
@@ -199,30 +215,50 @@
 //! | 3    | BLOCKED: SYS_VMM_CREATE denied (no SILO_ADMIN capability)      |
 //!
 //! A failed step is logged with its `errno` name; the component never panics.
+//!
+//! # Display broker (v1 scope)
+//!
+//! The daemon brokers the kernel display syscalls 605-607 (`DISPLAY_INFO`,
+//! `DISPLAY_READ`, `DISPLAY_INPUT`) and the shared pixel region
+//! (`DISPLAY_OPEN`, `DISPLAY_SYNC`, `DISPLAY_CLOSE`). v1 targets the x86
+//! 16/32-bit BIOS display path (text console then VBE pixels); Windows, UEFI
+//! and OVMF guests are out of scope. Text output is served through
+//! `DisplayInfo`/`DisplayRead` without a shared region; pixel modes use the
+//! shared region opened by `DisplayOpen` (one region of at most
+//! [`s9vm_control::DISPLAY_REGION_MAX_LEN`] bytes per session, at most
+//! [`MAX_DISPLAY_SESSIONS`] sessions). The phase-0 engine (boot/HLT/VGA) lives
+//! on another branch.
 
 #![no_std]
 #![no_main]
+
+mod display;
 
 use core::{
     fmt::{self, Write as _},
     panic::PanicInfo,
 };
-use strat9_abi::vmm::{
-    exit_kind, VmmExitEvent, VmmImageInfo, VmmInfo, VmmRegs, VmmVcpuInfo, VmmWorldEntry,
-    VmmWorldStats, VMM_ABI_VERSION, VMM_DISK_SECTOR_SIZE,
-};
 use s9vm_control::{
-    DecodeError, Header, Request, Response, VmEntry, VmList, HEADER_LEN, IMAGE_NAME_MAX,
-    MAX_CONSOLE_READ, MAX_CONSOLE_WRITE, MAX_LIST_ENTRIES, MAX_PAYLOAD,
-    STATUS_ALREADY_EXISTS, STATUS_BAD_STATE, STATUS_INTERNAL,
-    STATUS_INVALID_IMAGE, STATUS_INVALID_NAME, STATUS_LIMIT, STATUS_NOT_FOUND, VMM_NAME_MAX,
-    valid_image_name,
+    valid_image_name, write_region_header, DecodeError, DisplayRect, DisplayRegionHeader, Header,
+    Request, Response, VmEntry, VmList, DISPLAY_EVENT_LEN, DISPLAY_FLAG_ABSOLUTE,
+    DISPLAY_FLAG_CURSOR, DISPLAY_FLAG_FULL, DISPLAY_MAX_HEIGHT, DISPLAY_MAX_RECTS,
+    DISPLAY_MAX_WIDTH, DISPLAY_MODE_OFF, DISPLAY_MODE_PIXELS, DISPLAY_MODE_TEXT,
+    DISPLAY_REGION_HEADER, DISPLAY_REGION_MAX_LEN, HEADER_LEN, IMAGE_NAME_MAX, MAX_CONSOLE_READ,
+    MAX_CONSOLE_WRITE, MAX_DISPLAY_EVENTS, MAX_DISPLAY_READ, MAX_LIST_ENTRIES, MAX_PAYLOAD,
+    STATUS_ALREADY_EXISTS, STATUS_BAD_STATE, STATUS_INTERNAL, STATUS_INVALID_IMAGE,
+    STATUS_INVALID_NAME, STATUS_LIMIT, STATUS_NOT_FOUND, VMM_NAME_MAX,
 };
 use spin::Mutex;
+use strat9_abi::vmm::{
+    exit_kind, regs_flags, VmmExitEvent, VmmImageInfo, VmmInfo, VmmLinuxInfo, VmmLinuxRequest,
+    VmmRegs, VmmVcpuInfo, VmmWorldEntry, VmmWorldStats, VMM_ABI_VERSION,
+    VMM_DISK_MAX_CHUNKED_BYTES, VMM_DISK_SECTOR_SIZE, VMM_LINUX_ABI_VERSION, VMM_LINUX_IMAGE_MAX,
+    VMM_LINUX_INITRD_MAX,
+};
 use strat9_elf_core::{build::ImageWriter, Header as ElfHeader, ET_EXEC, PF_R, PF_W, PF_X};
 use strat9_syscall::{
     call,
-    data::{IpcMessage, TimeSpec},
+    data::{FileStat, IpcMessage, TimeSpec},
     error::Error,
     flag, number, CLOCK_MONOTONIC,
 };
@@ -257,16 +293,28 @@ const IMAGE_PATH_MAX: usize = IMAGE_PATH_PREFIX.len() + IMAGE_NAME_MAX;
 const DYN_IMAGE_GPA: u64 = 0x10_0000;
 /// Base page size used to align ELF load spans.
 const ELF_PAGE_SIZE: u64 = 0x1000;
-/// Hard cap on the guest image size (1 MiB).
-const GUEST_IMAGE_MAX: usize = 1024 * 1024;
-/// Hard cap on the initrd archive size (64 KiB).
-const INITRD_MAX_BYTES: usize = 64 * 1024;
+/// Hard cap on the guest image size (16 MiB): the ELF guest and a Linux
+/// `bzImage` share the same bounded buffer, matching the `UserSlice` bound.
+const GUEST_IMAGE_MAX: usize = 16 * 1024 * 1024;
+const _: () = assert!(GUEST_IMAGE_MAX == VMM_LINUX_IMAGE_MAX);
+/// Command line passed to a Linux `bzImage` guest (no panic parameter;
+/// serial console and the virtio disk root of phase 4).
+const LINUX_CMDLINE: &[u8] = b"console=ttyS0 root=/dev/vda rw s9vm.guest=1";
+/// Boot protocol magic `"HdrS"` at offset `0x202`.
+const BZIMAGE_HEADER_OFFSET: usize = 0x202;
+/// Boot flag `0xAA55` at offset `0x1FE`.
+const BZIMAGE_BOOT_FLAG_OFFSET: usize = 0x1FE;
+/// Hard cap on the initrd archive size (16 MiB), matching the ABI.
+const INITRD_MAX_BYTES: usize = 16 * 1024 * 1024;
+const _: () = assert!(INITRD_MAX_BYTES == VMM_LINUX_INITRD_MAX);
 /// Guest-physical address the initrd module is loaded at (inside the identity
 /// window, above the kernel image: `0x100000..0x103000`).
 const INITRD_GPA: u64 = 0x0020_0000;
 /// Size of the generated boot disk image: one sector for the label plus seven
 /// zero sectors, a valid sector-multiple content for the virtio-blk device.
 const DISK_IMAGE_LEN: usize = 4096;
+/// Streaming buffer size for `load_initfs_disk_chunked`.
+const DISK_CHUNK_LEN: usize = 64 * 1024;
 /// World name used by the real-guest mode.
 const GUEST_WORLD_NAME: &[u8] = b"guest";
 /// The guest kernel is an ET_EXEC image linked at 0x0010_0000; loading it at
@@ -326,6 +374,10 @@ const RFLAGS_RESERVED: u64 = 0x2;
 const PERM_READ_WRITE: u64 = 0b011;
 /// Memory type write-back.
 const MEMTYPE_WRITEBACK: u64 = 0;
+/// Fixed VBE linear framebuffer window reserved before START
+/// (`workspace/kernel/src/s9vm/vbe.rs`; scope v1: x86 BIOS guests only).
+const DISPLAY_LFB_GPA: u64 = 0xE000_0000;
+const DISPLAY_LFB_LEN: u64 = 4 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Logging (no allocation)
@@ -433,6 +485,49 @@ fn vmm_destroy_vcpu(vcpu: u64) -> Result<(), Error> {
     unsafe { strat9_syscall::syscall1(number::SYS_VMM_DESTROY_VCPU, vcpu as usize) }.map(|_| ())
 }
 
+/// `SYS_VMM_LOAD_LINUX` (612): load a Linux `bzImage` (64-bit boot protocol).
+fn vmm_load_linux(
+    world: u64,
+    image: &[u8],
+    cmdline: &[u8],
+    initrd: &[u8],
+    info: &mut VmmLinuxInfo,
+) -> Result<(), Error> {
+    let request = VmmLinuxRequest {
+        abi_version: VMM_LINUX_ABI_VERSION,
+        reserved: 0,
+        image_ptr: image.as_ptr() as u64,
+        image_len: image.len() as u64,
+        cmdline_ptr: cmdline.as_ptr() as u64,
+        cmdline_len: cmdline.len() as u64,
+        initrd_ptr: if initrd.is_empty() {
+            0
+        } else {
+            initrd.as_ptr() as u64
+        },
+        initrd_len: initrd.len() as u64,
+    };
+    // SAFETY: `image`, `cmdline` and `initrd` are live userspace buffers and
+    // `request` / `info` are live userspace structs for the duration of the call.
+    unsafe {
+        strat9_syscall::syscall3(
+            number::SYS_VMM_LOAD_LINUX,
+            world as usize,
+            &request as *const VmmLinuxRequest as usize,
+            info as *mut VmmLinuxInfo as usize,
+        )
+    }
+    .map(|_| ())
+}
+
+/// Detects a Linux x86 boot-protocol image by its setup header.
+fn is_bzimage(bytes: &[u8]) -> bool {
+    bytes.len() > BZIMAGE_HEADER_OFFSET + 4
+        && &bytes[BZIMAGE_HEADER_OFFSET..BZIMAGE_HEADER_OFFSET + 4] == b"HdrS"
+        && bytes[BZIMAGE_BOOT_FLAG_OFFSET] == 0x55
+        && bytes[BZIMAGE_BOOT_FLAG_OFFSET + 1] == 0xAA
+}
+
 /// `SYS_VMM_LOAD_IMAGE`: load an ELF64 image at a guest-physical base.
 fn vmm_load_image(
     world: u64,
@@ -485,6 +580,35 @@ fn vmm_load_disk(world: u64, image: &[u8]) -> Result<(), Error> {
             world as usize,
             image.as_ptr() as usize,
             image.len(),
+        )
+    }
+    .map(|_| ())
+}
+
+/// `SYS_VMM_DISK_BEGIN` (608): size and reset a world disk for chunked writes.
+fn vmm_disk_begin(world: u64, total_bytes: u64) -> Result<(), Error> {
+    // SAFETY: plain integer arguments.
+    unsafe {
+        strat9_syscall::syscall2(
+            number::SYS_VMM_DISK_BEGIN,
+            world as usize,
+            total_bytes as usize,
+        )
+    }
+    .map(|_| ())
+}
+
+/// `SYS_VMM_DISK_WRITE` (609): write one bounded chunk at a byte offset.
+fn vmm_disk_write(world: u64, offset: u64, bytes: &[u8]) -> Result<(), Error> {
+    // SAFETY: `bytes` is a live userspace buffer; the kernel copies it before
+    // returning.
+    unsafe {
+        strat9_syscall::syscall4(
+            number::SYS_VMM_DISK_WRITE,
+            world as usize,
+            offset as usize,
+            bytes.as_ptr() as usize,
+            bytes.len(),
         )
     }
     .map(|_| ())
@@ -697,6 +821,8 @@ static mut PAGE_TABLE_BLOB: [u8; PAGE_TABLE_BLOB_LEN] = [0u8; PAGE_TABLE_BLOB_LE
 static mut INITRD: [u8; INITRD_MAX_BYTES] = [0u8; INITRD_MAX_BYTES];
 /// Storage for the boot disk image loaded through `SYS_VMM_LOAD_DISK`.
 static mut DISK_IMAGE: [u8; DISK_IMAGE_LEN] = [0u8; DISK_IMAGE_LEN];
+/// Streaming buffer for the chunked initfs disk loader.
+static mut DISK_CHUNK: [u8; DISK_CHUNK_LEN] = [0u8; DISK_CHUNK_LEN];
 
 /// Returns the writable guest-image buffer.
 fn guest_image_buffer() -> &'static mut [u8] {
@@ -748,6 +874,17 @@ fn disk_image_buffer() -> &'static mut [u8] {
         core::slice::from_raw_parts_mut(
             core::ptr::addr_of_mut!(DISK_IMAGE) as *mut u8,
             DISK_IMAGE_LEN,
+        )
+    }
+}
+
+/// Returns the writable streaming buffer for the chunked disk loader.
+fn disk_chunk_buffer() -> &'static mut [u8] {
+    // SAFETY: same single-threaded contract as `guest_image_buffer`.
+    unsafe {
+        core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(DISK_CHUNK) as *mut u8,
+            DISK_CHUNK_LEN,
         )
     }
 }
@@ -1014,14 +1151,18 @@ enum GuestImageState {
     Absent,
 }
 
-/// Failure while reading `/initfs/s9vm-guest`.
+/// Failure while reading `/initfs/s9vm-guest` or a staged disk image.
 enum GuestLoadError {
     /// The file could not be opened for a reason other than absence.
     Open(Error),
     /// A read failed after the bounded retry budget.
     Read(Error),
-    /// The image is larger than [`GUEST_IMAGE_MAX`].
+    /// The image is larger than the stage's bound.
     TooLarge,
+    /// `SYS_VMM_DISK_BEGIN` failed.
+    Begin(Error),
+    /// `SYS_VMM_DISK_WRITE` failed.
+    Write(Error),
 }
 
 impl GuestLoadError {
@@ -1031,13 +1172,17 @@ impl GuestLoadError {
             Self::Open(_) => "open-failed",
             Self::Read(_) => "read-failed",
             Self::TooLarge => "image-too-large",
+            Self::Begin(_) => "disk-begin-failed",
+            Self::Write(_) => "disk-write-failed",
         }
     }
 
     /// Underlying `errno` name when the failure came from a syscall.
     fn errno(&self) -> &'static str {
         match self {
-            Self::Open(error) | Self::Read(error) => error.name(),
+            Self::Open(error) | Self::Read(error) | Self::Begin(error) | Self::Write(error) => {
+                error.name()
+            }
             Self::TooLarge => "E2BIG",
         }
     }
@@ -1094,6 +1239,72 @@ fn read_initfs_file(path: &str, buffer: &mut [u8]) -> Result<Option<usize>, Gues
     result
 }
 
+/// Streams an `/initfs` disk image into the world via `SYS_VMM_DISK_BEGIN`
+/// (608) and `SYS_VMM_DISK_WRITE` (609), in 64 KiB chunks.
+///
+/// Returns `Ok(None)` when the file is not staged, otherwise the file size in
+/// bytes. The disk capacity is the file size rounded up to a 512-byte sector,
+/// so files larger than the 16 MiB single-call `SYS_VMM_LOAD_DISK` bound
+/// (and up to `VMM_DISK_MAX_CHUNKED_BYTES`) are supported without a static
+/// image buffer. Each chunk is written at its sector-aligned byte offset; the
+/// call fails with `TooLarge` above the ABI disk bound.
+///
+/// Host tests cover the device resize/range-write primitives and the ABI
+/// constants; the initfs streaming loop itself runs in the live guest image
+/// and is not covered by a host unit test.
+fn load_initfs_disk_chunked(world: u64, path: &str) -> Result<Option<usize>, GuestLoadError> {
+    let fd = match call::open(path, flag::O_RDONLY) {
+        Ok(fd) => fd,
+        Err(Error::NotFound) | Err(Error::BadHandle) => return Ok(None),
+        Err(error) => return Err(GuestLoadError::Open(error)),
+    };
+    let result = (|| -> Result<usize, GuestLoadError> {
+        let mut stat = FileStat::zeroed();
+        call::fstat(fd, &mut stat).map_err(GuestLoadError::Read)?;
+        let file_len = stat.st_size;
+        if file_len == 0 {
+            return Err(GuestLoadError::Read(Error::InvalidArgument));
+        }
+        if file_len > VMM_DISK_MAX_CHUNKED_BYTES {
+            return Err(GuestLoadError::TooLarge);
+        }
+        let target = file_len
+            .checked_add(VMM_DISK_SECTOR_SIZE - 1)
+            .map(|len| (len / VMM_DISK_SECTOR_SIZE) * VMM_DISK_SECTOR_SIZE)
+            .ok_or(GuestLoadError::TooLarge)?;
+        if target == 0 || target > VMM_DISK_MAX_CHUNKED_BYTES {
+            return Err(GuestLoadError::TooLarge);
+        }
+        vmm_disk_begin(world, target).map_err(GuestLoadError::Begin)?;
+        let chunk = disk_chunk_buffer();
+        let mut offset = 0u64;
+        let mut retries = 0u32;
+        while offset < file_len {
+            let want = core::cmp::min((file_len - offset) as usize, chunk.len());
+            match call::read(fd, &mut chunk[..want]) {
+                Ok(0) => return Err(GuestLoadError::Read(Error::InvalidArgument)),
+                Ok(count) => {
+                    vmm_disk_write(world, offset, &chunk[..count])
+                        .map_err(GuestLoadError::Write)?;
+                    offset += count as u64;
+                    retries = 0;
+                }
+                Err(error) if error.is_retryable() => {
+                    retries += 1;
+                    if retries > MAX_READ_RETRIES {
+                        return Err(GuestLoadError::Read(error));
+                    }
+                    let _ = call::sched_yield();
+                }
+                Err(error) => return Err(GuestLoadError::Read(error)),
+            }
+        }
+        Ok(file_len as usize)
+    })();
+    let _ = call::close(fd);
+    result.map(Some)
+}
+
 /// Builds the fixed `/initfs/s9vm-image-<name>` path in `buffer`.
 fn build_image_path<'a>(name: &[u8], buffer: &'a mut [u8; IMAGE_PATH_MAX]) -> Option<&'a str> {
     if name.is_empty() || !valid_image_name(name) {
@@ -1141,7 +1352,9 @@ fn image_layout(bytes: &[u8]) -> Result<(u64, bool), u8> {
     } else {
         DYN_IMAGE_GPA
     };
-    let span = span_end.checked_sub(base_vaddr).ok_or(STATUS_INVALID_IMAGE)?;
+    let span = span_end
+        .checked_sub(base_vaddr)
+        .ok_or(STATUS_INVALID_IMAGE)?;
     let span_min = load_base;
     let span_max = load_base.checked_add(span).ok_or(STATUS_INVALID_IMAGE)?;
     let blob_end = PAGE_TABLE_BLOB_GPA + PAGE_TABLE_BLOB_LEN as u64;
@@ -1166,7 +1379,7 @@ fn map_image_error(error: Error) -> u8 {
     }
 }
 
-/// Reads `/initfs/s9vm-guest` into the static buffer (bounded to 1 MiB).
+/// Reads `/initfs/s9vm-guest` into the static buffer (bounded to 16 MiB).
 ///
 /// A truncated ELF would be rejected later with a useless error, so an
 /// oversized file is rejected here.
@@ -1447,6 +1660,61 @@ fn run_guest_policy_loop(world: u64, vcpu: u64) -> Result<GuestRunReport, Error>
     Ok(report)
 }
 
+/// Builds the initial 64-bit boot-protocol register block of a Linux guest.
+fn linux_registers(info: &VmmLinuxInfo) -> VmmRegs {
+    let mut regs = guest_registers();
+    regs.flags = regs_flags::BOOT_PROTOCOL_64;
+    regs.rip = info.entry;
+    regs.rsp = info.stack_top;
+    regs.rsi = info.boot_params_gpa;
+    regs.rdi = 0;
+    regs.rbx = 0;
+    regs.rbp = 0;
+    regs.rflags = RFLAGS_RESERVED;
+    regs.cr3 = info.cr3;
+    regs
+}
+
+/// Loads a Linux `bzImage` into a world, attaching a staged initrd if present.
+fn prepare_linux_guest(world: u64, image: &[u8]) -> Result<VmmLinuxInfo, Error> {
+    let initrd: &[u8] = match read_initfs_file(PATH_INITRD, initrd_buffer()) {
+        Ok(Some(len)) => &initrd_buffer()[..len],
+        _ => &[],
+    };
+    let mut info = VmmLinuxInfo::default();
+    vmm_load_linux(world, image, LINUX_CMDLINE, initrd, &mut info)?;
+    log!(
+        "[s9vm-vmm] LOAD_LINUX entry={:#x} base={:#x} end={:#x} boot_params={:#x} \
+gdt={:#x} stack={:#x} cr3={:#x} initrd={:#x} span={:#x}..{:#x}",
+        info.entry,
+        info.kernel_base,
+        info.kernel_end,
+        info.boot_params_gpa,
+        info.gdt_gpa,
+        info.stack_top,
+        info.cr3,
+        info.initrd_gpa,
+        info.span_min,
+        info.span_max
+    );
+    Ok(info)
+}
+
+/// Boots a Linux `bzImage` real guest and drains its policy exits.
+fn boot_linux_guest(world: u64, vcpu: u64, image: &[u8]) -> Result<bool, Error> {
+    let info = prepare_linux_guest(world, image)?;
+    vmm_set_regs(vcpu, &linux_registers(&info))?;
+    log!(
+        "[s9vm-vmm] guest linux: SYS_VMM_RUN rip={:#x} rsp={:#x} rsi={:#x} cr3={:#x}",
+        info.entry,
+        info.stack_top,
+        info.boot_params_gpa,
+        info.cr3
+    );
+    let report = run_guest_policy_loop(world, vcpu)?;
+    Ok(report.halt)
+}
+
 /// Boots the real guest image: boot sequence, registers and run loop.
 ///
 /// Ordering matters on the kernel side:
@@ -1459,6 +1727,14 @@ fn run_guest_policy_loop(world: u64, vcpu: u64) -> Result<GuestRunReport, Error>
 /// * `LOAD_DISK` only needs the world, but is issued before `BOOT_PARAMS` so
 ///   the guest boots with its final block-device content.
 fn boot_real_guest(world: u64, vcpu: u64, image_len: usize) -> Result<bool, Error> {
+    let staged = &guest_elf_buffer()[..image_len];
+    if is_bzimage(staged) {
+        log!(
+            "[s9vm-vmm] detected Linux bzImage ({} bytes): boot protocol 64",
+            image_len
+        );
+        return boot_linux_guest(world, vcpu, staged);
+    }
     // 1. Kernel command line (published by BOOT_PARAMS).
     log!(
         "[s9vm-vmm] guest 1/10: SYS_VMM_SET_CMDLINE ({} bytes)",
@@ -1566,16 +1842,17 @@ fn boot_real_guest(world: u64, vcpu: u64, image_len: usize) -> Result<bool, Erro
     );
     vmm_acpi(world, ACPI_WINDOW_GPA)?;
 
-    // 7. Block-device content: a staged image when the builder provided one,
-    //    otherwise the built-in labelled disk.
-    let disk = match read_initfs_file(PATH_DISK_IMAGE, disk_image_buffer()) {
+    // 7. Block-device content: a staged image is streamed in chunks (also
+    //    supports disks larger than the 16 MiB single-call LOAD_DISK bound);
+    //    otherwise the built-in labelled disk is loaded in one call.
+    let disk_len = match load_initfs_disk_chunked(world, PATH_DISK_IMAGE) {
         Ok(Some(len)) => {
             log!(
-                "[s9vm-vmm] guest 7/10: SYS_VMM_LOAD_DISK ({} bytes from {})",
+                "[s9vm-vmm] guest 7/10: SYS_VMM_DISK_BEGIN/WRITE ({} bytes from {}, chunked)",
                 len,
                 PATH_DISK_IMAGE
             );
-            &disk_image_buffer()[..len]
+            len
         }
         Ok(None) => {
             let built = build_disk_image();
@@ -1583,7 +1860,8 @@ fn boot_real_guest(world: u64, vcpu: u64, image_len: usize) -> Result<bool, Erro
                 "[s9vm-vmm] guest 7/10: SYS_VMM_LOAD_DISK ({} bytes, built-in)",
                 built.len()
             );
-            built
+            vmm_load_disk(world, built)?;
+            built.len()
         }
         Err(error) => {
             log!(
@@ -1592,14 +1870,15 @@ fn boot_real_guest(world: u64, vcpu: u64, image_len: usize) -> Result<bool, Erro
                 error.name(),
                 error.errno()
             );
-            build_disk_image()
+            let built = build_disk_image();
+            vmm_load_disk(world, built)?;
+            built.len()
         }
     };
-    vmm_load_disk(world, disk)?;
     log!(
         "[s9vm-vmm] disk: {} bytes ({} sectors), world device content provisioned",
-        disk.len(),
-        disk.len() / VMM_DISK_SECTOR_SIZE as usize
+        disk_len,
+        (disk_len as u64 + VMM_DISK_SECTOR_SIZE - 1) / VMM_DISK_SECTOR_SIZE
     );
 
     // 8. Boot parameters (after ACPI, cmdline, modules and disk).
@@ -2094,15 +2373,62 @@ const WORKER_STACK_SIZE: usize = 32 * 1024;
 static mut WORKER_STACKS: [[u8; WORKER_STACK_SIZE]; MAX_WORLDS] =
     [[0u8; WORKER_STACK_SIZE]; MAX_WORLDS];
 
+/// Maximum concurrent display sessions (one per webadmin-visible world).
+const MAX_DISPLAY_SESSIONS: usize = 4;
+
+/// One shared-pixel display session opened through DISPLAY_OPEN.
+#[derive(Clone, Copy)]
+struct DisplaySession {
+    live: bool,
+    id: u64,
+    session: u32,
+    world: u64,
+    region: usize,
+    region_len: usize,
+    export: usize,
+    seq: u32,
+    mode: u8,
+    format: u8,
+    width: u32,
+    height: u32,
+    stride: u32,
+    full_pending: bool,
+    absolute: bool,
+}
+
+impl DisplaySession {
+    const EMPTY: Self = Self {
+        live: false,
+        id: 0,
+        session: 0,
+        world: 0,
+        region: 0,
+        region_len: 0,
+        export: 0,
+        seq: 0,
+        mode: 0,
+        format: 0,
+        width: 0,
+        height: 0,
+        stride: 0,
+        full_pending: false,
+        absolute: false,
+    };
+}
+
 /// Fixed-size daemon state, protected for future background run threads.
 struct DaemonState {
     slots: [VmSlot; MAX_WORLDS],
+    sessions: [DisplaySession; MAX_DISPLAY_SESSIONS],
+    next_session: u32,
 }
 
 impl DaemonState {
     const fn new() -> Self {
         Self {
             slots: [VmSlot::EMPTY; MAX_WORLDS],
+            sessions: [DisplaySession::EMPTY; MAX_DISPLAY_SESSIONS],
+            next_session: 0,
         }
     }
 }
@@ -2122,9 +2448,11 @@ fn daemon_list() -> Response {
     let state = DAEMON.lock();
     let placeholder = match VmEntry::new(0, 0, 0, 0, b"x") {
         Some(entry) => entry,
-        None => return Response::Error {
-            code: STATUS_INTERNAL,
-        },
+        None => {
+            return Response::Error {
+                code: STATUS_INTERNAL,
+            }
+        }
     };
     let mut entries = [placeholder; MAX_LIST_ENTRIES];
     let mut count = 0usize;
@@ -2141,9 +2469,7 @@ fn daemon_list() -> Response {
     }
     match VmList::new(&entries[..count]) {
         Some(list) => Response::List(list),
-        None => Response::Error {
-            code: STATUS_LIMIT,
-        },
+        None => Response::Error { code: STATUS_LIMIT },
     }
 }
 
@@ -2152,19 +2478,14 @@ fn daemon_create(name: &[u8]) -> Response {
     let mut state = DAEMON.lock();
     let len = name.len();
     for slot in state.slots.iter() {
-        if slot.live
-            && slot.name_len as usize == len
-            && &slot.name[..len] == name
-        {
+        if slot.live && slot.name_len as usize == len && &slot.name[..len] == name {
             return Response::Error {
                 code: STATUS_ALREADY_EXISTS,
             };
         }
     }
     let Some(index) = state.slots.iter().position(|slot| !slot.live) else {
-        return Response::Error {
-            code: STATUS_LIMIT,
-        };
+        return Response::Error { code: STATUS_LIMIT };
     };
     match vmm_create(name, 0) {
         Ok(handle) => {
@@ -2376,6 +2697,21 @@ fn daemon_start(id: u64, spin: bool, image_name: &[u8]) -> Response {
         }
         (index, slot.handle)
     };
+    // VBE linear framebuffer has a fixed GPA and must be mapped before the
+    // first RUN (v1 scope: x86 BIOS guests; phase 0 boot uses the same hook).
+    if vmm_map_mem(
+        handle,
+        DISPLAY_LFB_GPA,
+        DISPLAY_LFB_LEN,
+        PERM_READ_WRITE,
+        MEMTYPE_WRITEBACK,
+    )
+    .is_err()
+    {
+        return Response::Error {
+            code: STATUS_INTERNAL,
+        };
+    }
 
     if image_name.is_empty() {
         let vcpu = match vmm_create_vcpu(handle, 0) {
@@ -2434,6 +2770,40 @@ fn daemon_start(id: u64, spin: bool, image_name: &[u8]) -> Response {
         }
     };
     let image = &buffer[..len];
+    if is_bzimage(image) {
+        let vcpu = match vmm_create_vcpu(handle, 0) {
+            Ok(vcpu) => vcpu,
+            Err(_) => {
+                return Response::Error {
+                    code: STATUS_INTERNAL,
+                };
+            }
+        };
+        let info = match prepare_linux_guest(handle, image) {
+            Ok(info) => info,
+            Err(error) => {
+                daemon_abort_start(index, id, vcpu);
+                return Response::Error {
+                    code: map_image_error(error),
+                };
+            }
+        };
+        if vmm_set_regs(vcpu, &linux_registers(&info)).is_err() {
+            daemon_abort_start(index, id, vcpu);
+            return Response::Error {
+                code: STATUS_INTERNAL,
+            };
+        }
+        log!(
+            "[s9vm-vmm] daemon START linux id={} entry={:#x} stack={:#x} rsi={:#x} cr3={:#x}",
+            id,
+            info.entry,
+            info.stack_top,
+            info.boot_params_gpa,
+            info.cr3
+        );
+        return daemon_activate_start(index, id, handle, vcpu);
+    }
     let (load_base, self_contained) = match image_layout(image) {
         Ok(layout) => layout,
         Err(code) => {
@@ -2497,7 +2867,11 @@ fn daemon_pause(id: u64) -> Response {
     match vmm_pause(handle) {
         Ok(()) => {
             let mut state = DAEMON.lock();
-            if let Some(slot) = state.slots.iter_mut().find(|slot| slot.live && slot.id == id) {
+            if let Some(slot) = state
+                .slots
+                .iter_mut()
+                .find(|slot| slot.live && slot.id == id)
+            {
                 slot.state = strat9_abi::vmm::state::PAUSED;
             }
             log!("[s9vm-vmm] daemon PAUSE id={}", id);
@@ -2593,6 +2967,7 @@ fn daemon_destroy(id: u64) -> Response {
                 *slot = VmSlot::EMPTY;
             }
         }
+        daemon_display_drop_world(id);
         log!("[s9vm-vmm] daemon DESTROY id={}", id);
         Response::Ok
     } else {
@@ -2663,6 +3038,560 @@ fn daemon_console_write(id: u64, bytes: &[u8]) -> Response {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Display broker (SYS_VMM_DISPLAY_INFO/READ/INPUT, 605..=607)
+// ---------------------------------------------------------------------------
+
+/// Page size used for the shared display region mapping.
+const DISPLAY_PAGE_SIZE: usize = 4096;
+const DISPLAY_PROT_NONE: usize = 0;
+const DISPLAY_PROT_READ_WRITE: usize = 3;
+const DISPLAY_MAP_PRIVATE: usize = 2;
+const DISPLAY_MAP_ANONYMOUS: usize = 0x20;
+/// Maximum bytes requested from `SYS_VMM_DISPLAY_READ` per call.
+const DISPLAY_READ_CHUNK: usize = 4096;
+
+/// Maps a kernel display syscall error onto a protocol status.
+fn map_display_error(error: Error) -> Response {
+    Response::Error {
+        code: match error {
+            Error::NotFound => STATUS_NOT_FOUND,
+            Error::Again | Error::Busy => STATUS_BAD_STATE,
+            _ => STATUS_INTERNAL,
+        },
+    }
+}
+
+/// Resolves the kernel world handle of a live VM id.
+fn daemon_world_handle(id: u64) -> Option<u64> {
+    let state = DAEMON.lock();
+    state
+        .slots
+        .iter()
+        .find(|slot| slot.live && slot.id == id)
+        .map(|slot| slot.handle)
+}
+
+/// Releases a daemon-side display region (export handle + mapping).
+fn display_region_release(export: usize, region: usize, region_len: usize) {
+    if export != 0 {
+        let _ = call::handle_close(export);
+    }
+    if region != 0 {
+        let _ = unsafe { call::funmap(region, region_len) };
+    }
+}
+
+/// Maps a zeroed, page-aligned RW anonymous region exportable by the kernel.
+///
+/// A one-page PROT_NONE guard is mapped first so the kernel cannot merge this
+/// VMA into the preceding one (which would make `mem_region_export` fail).
+fn display_region_map(len: usize) -> Option<usize> {
+    let len = (len.checked_add(DISPLAY_PAGE_SIZE - 1)?) & !(DISPLAY_PAGE_SIZE - 1);
+    let guard = match unsafe {
+        strat9_syscall::syscall6(
+            number::SYS_MMAP,
+            0,
+            DISPLAY_PAGE_SIZE,
+            DISPLAY_PROT_NONE,
+            DISPLAY_MAP_PRIVATE | DISPLAY_MAP_ANONYMOUS,
+            0,
+            0,
+        )
+    } {
+        Ok(addr) if addr != 0 => Some(addr),
+        _ => None,
+    };
+    let mapped = unsafe {
+        strat9_syscall::syscall6(
+            number::SYS_MMAP,
+            0,
+            len,
+            DISPLAY_PROT_READ_WRITE,
+            DISPLAY_MAP_PRIVATE | DISPLAY_MAP_ANONYMOUS,
+            0,
+            0,
+        )
+    };
+    if let Some(guard) = guard {
+        let _ = unsafe { call::funmap(guard, DISPLAY_PAGE_SIZE) };
+    }
+    let addr = mapped.ok()?;
+    if addr == 0 {
+        return None;
+    }
+    // Anonymous mmap is lazy; fault/zero every page so export succeeds.
+    // SAFETY: fresh RW anonymous mapping of `len` bytes owned by this daemon.
+    unsafe {
+        core::ptr::write_bytes(addr as *mut u8, 0, len);
+    }
+    Some(addr)
+}
+
+/// Copies the kernel dirty rectangles into protocol rectangles.
+fn display_rects_from(info: &display::VmmDisplayInfo) -> ([DisplayRect; DISPLAY_MAX_RECTS], usize) {
+    let mut rects = [DisplayRect::ZERO; DISPLAY_MAX_RECTS];
+    let count = (info.rect_count as usize).min(DISPLAY_MAX_RECTS);
+    for (i, rect) in rects.iter_mut().take(count).enumerate() {
+        let src = info.rects[i];
+        *rect = DisplayRect {
+            x: src.x,
+            y: src.y,
+            width: src.width,
+            height: src.height,
+        };
+    }
+    (rects, count)
+}
+
+/// `DisplayInfo`: snapshot kernel display metadata and drain dirty rects.
+fn daemon_display_info(id: u64) -> Response {
+    let Some(handle) = daemon_world_handle(id) else {
+        return Response::Error {
+            code: STATUS_NOT_FOUND,
+        };
+    };
+    let mut info = display::VmmDisplayInfo::ZERO;
+    if let Err(error) = display::vmm_display_info(handle, &mut info) {
+        return map_display_error(error);
+    }
+    let (rects, count) = display_rects_from(&info);
+    Response::DisplayInfo {
+        mode: info.mode as u8,
+        format: info.format as u8,
+        flags: info.flags as u8,
+        reserved: 0,
+        seq: info.seq,
+        width: info.width,
+        height: info.height,
+        stride: info.stride,
+        cursor_x: info.cursor_x,
+        cursor_y: info.cursor_y,
+        rect_count: count as u8,
+        rects,
+    }
+}
+
+/// `DisplayRead`: read up to [`MAX_DISPLAY_READ`] surface bytes from the world.
+fn daemon_display_read(
+    id: u64,
+    seq: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    offset: u32,
+) -> Response {
+    let Some(handle) = daemon_world_handle(id) else {
+        return Response::Error {
+            code: STATUS_NOT_FOUND,
+        };
+    };
+    let request = display::VmmDisplayReadRequest {
+        abi_version: display::DISPLAY_ABI_VERSION,
+        seq,
+        x,
+        y,
+        width,
+        height,
+        offset,
+        reserved: 0,
+    };
+    let mut buf = [0u8; MAX_DISPLAY_READ];
+    match display::vmm_display_read(handle, &request, &mut buf) {
+        Ok(n) if n as usize <= MAX_DISPLAY_READ => Response::DisplayData {
+            seq,
+            len: n as u16,
+            bytes: buf,
+        },
+        Ok(_) => Response::Error {
+            code: STATUS_INTERNAL,
+        },
+        Err(error) => map_display_error(error),
+    }
+}
+
+/// `DisplayInput`: forward up to [`MAX_DISPLAY_EVENTS`] decoded input events.
+fn daemon_display_input(id: u64, events: &[u8]) -> Response {
+    if events.len() % DISPLAY_EVENT_LEN != 0
+        || events.len() > MAX_DISPLAY_EVENTS * DISPLAY_EVENT_LEN
+    {
+        return Response::Error {
+            code: STATUS_INTERNAL,
+        };
+    }
+    let Some(handle) = daemon_world_handle(id) else {
+        return Response::Error {
+            code: STATUS_NOT_FOUND,
+        };
+    };
+    let count = events.len() / DISPLAY_EVENT_LEN;
+    if count == 0 {
+        return Response::DisplayWritten { accepted: 0 };
+    }
+    let mut decoded = [display::VmmDisplayInputEvent::default(); MAX_DISPLAY_EVENTS];
+    for (i, slot) in decoded.iter_mut().take(count).enumerate() {
+        let base = i * DISPLAY_EVENT_LEN;
+        let Some(event) = display::decode_input_event(&events[base..base + DISPLAY_EVENT_LEN])
+        else {
+            return Response::Error {
+                code: STATUS_INTERNAL,
+            };
+        };
+        *slot = event;
+    }
+    match display::vmm_display_input(handle, &decoded[..count]) {
+        Ok(accepted) => Response::DisplayWritten {
+            accepted: accepted.min(u16::MAX as u64) as u16,
+        },
+        Err(error) => map_display_error(error),
+    }
+}
+
+/// `DisplayOpen`: map and export a shared region, grant it to the webadmin
+/// port owner, and record the session.
+fn daemon_display_open(id: u64, port_path: &str) -> Response {
+    let Some(handle) = daemon_world_handle(id) else {
+        return Response::Error {
+            code: STATUS_NOT_FOUND,
+        };
+    };
+    {
+        let state = DAEMON.lock();
+        if state.sessions.iter().any(|s| s.live && s.id == id) {
+            return Response::Error {
+                code: STATUS_ALREADY_EXISTS,
+            };
+        }
+        if !state.sessions.iter().any(|s| !s.live) {
+            return Response::Error { code: STATUS_LIMIT };
+        }
+    }
+    let port = match call::ipc_connect(port_path.as_bytes()) {
+        Ok(port) => port,
+        Err(error) => return map_display_error(error),
+    };
+    let region_len = DISPLAY_REGION_MAX_LEN as usize;
+    let Some(region) = display_region_map(region_len) else {
+        let _ = call::handle_close(port);
+        return Response::Error { code: STATUS_LIMIT };
+    };
+    let export = match call::mem_region_export(region) {
+        Ok(export) => export,
+        Err(_) => {
+            let _ = call::handle_close(port);
+            let _ = unsafe { call::funmap(region, region_len) };
+            return Response::Error {
+                code: STATUS_INTERNAL,
+            };
+        }
+    };
+    let client_handle = match call::handle_grant_to(export, port, number::CAP_RIGHT_READ) {
+        Ok(handle) => handle,
+        Err(error) => {
+            let _ = call::handle_close(port);
+            display_region_release(export, region, region_len);
+            return map_display_error(error);
+        }
+    };
+    let _ = call::handle_close(port);
+    let mut info = display::VmmDisplayInfo::ZERO;
+    if let Err(error) = display::vmm_display_info(handle, &mut info) {
+        display_region_release(export, region, region_len);
+        return map_display_error(error);
+    }
+    let mode = info.mode as u8;
+    let format = info.format as u8;
+    {
+        // SAFETY: live RW mapping owned by this session, released on failure.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(region as *mut u8, region_len) };
+        let mut header = DisplayRegionHeader::EMPTY;
+        header.mode = mode;
+        header.format = format;
+        header.flags = DISPLAY_FLAG_FULL as u16
+            | ((info.flags as u8) & (DISPLAY_FLAG_CURSOR | DISPLAY_FLAG_ABSOLUTE)) as u16;
+        header.seq = info.seq;
+        header.width = info.width;
+        header.height = info.height;
+        header.stride = info.stride;
+        header.cursor_x = info.cursor_x;
+        header.cursor_y = info.cursor_y;
+        header.rect_count = 0;
+        if write_region_header(bytes, &header).is_err() {
+            display_region_release(export, region, region_len);
+            return Response::Error {
+                code: STATUS_INTERNAL,
+            };
+        }
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    let session = {
+        let mut state = DAEMON.lock();
+        let Some(index) = state.sessions.iter().position(|s| !s.live) else {
+            drop(state);
+            display_region_release(export, region, region_len);
+            return Response::Error { code: STATUS_LIMIT };
+        };
+        state.next_session = state.next_session.wrapping_add(1);
+        if state.next_session == 0 {
+            state.next_session = 1;
+        }
+        let session = state.next_session;
+        state.sessions[index] = DisplaySession {
+            live: true,
+            id,
+            session,
+            world: handle,
+            region,
+            region_len,
+            export,
+            seq: info.seq,
+            mode,
+            format,
+            width: info.width,
+            height: info.height,
+            stride: info.stride,
+            full_pending: true,
+            absolute: (info.flags as u8 & DISPLAY_FLAG_ABSOLUTE) != 0,
+        };
+        session
+    };
+    Response::DisplayOpened {
+        session,
+        region_handle: client_handle as u64,
+        region_len: DISPLAY_REGION_MAX_LEN,
+        mode,
+        format,
+        seq: info.seq,
+        width: info.width,
+        height: info.height,
+        stride: info.stride,
+        cursor_x: info.cursor_x,
+        cursor_y: info.cursor_y,
+    }
+}
+
+/// `DisplaySync`: pull dirty surface rectangles into the shared region and
+/// rewrite its header.
+fn daemon_display_sync(id: u64, session_id: u32) -> Response {
+    let sess = {
+        let state = DAEMON.lock();
+        match state
+            .sessions
+            .iter()
+            .find(|s| s.live && s.id == id && s.session == session_id)
+        {
+            Some(sess) => *sess,
+            None => {
+                return Response::Error {
+                    code: STATUS_NOT_FOUND,
+                };
+            }
+        }
+    };
+    let mut info = display::VmmDisplayInfo::ZERO;
+    if let Err(error) = display::vmm_display_info(sess.world, &mut info) {
+        return map_display_error(error);
+    }
+    let mode = info.mode as u8;
+    let format = info.format as u8;
+    let kflags =
+        info.flags as u8 & (DISPLAY_FLAG_CURSOR | DISPLAY_FLAG_FULL | DISPLAY_FLAG_ABSOLUTE);
+    let absolute = (kflags & DISPLAY_FLAG_ABSOLUTE) != 0;
+    let (mut rects, count) = display_rects_from(&info);
+    let geometry_changed = mode != sess.mode
+        || format != sess.format
+        || info.width != sess.width
+        || info.height != sess.height
+        || info.stride != sess.stride;
+    let full = geometry_changed || (kflags & DISPLAY_FLAG_FULL) != 0 || sess.full_pending;
+    if mode != DISPLAY_MODE_OFF
+        && (info.width > DISPLAY_MAX_WIDTH || info.height > DISPLAY_MAX_HEIGHT)
+    {
+        return Response::Error {
+            code: STATUS_INTERNAL,
+        };
+    }
+    let has_surface = mode != DISPLAY_MODE_OFF && info.width > 0 && info.height > 0;
+    if full {
+        rects = [DisplayRect::ZERO; DISPLAY_MAX_RECTS];
+        if has_surface {
+            rects[0] = DisplayRect {
+                x: 0,
+                y: 0,
+                width: info.width,
+                height: info.height,
+            };
+        }
+    }
+    let mut flags = kflags;
+    if full {
+        flags |= DISPLAY_FLAG_FULL;
+    }
+    let rect_count = if full {
+        if has_surface {
+            1
+        } else {
+            0
+        }
+    } else {
+        count
+    };
+    let unchanged = !full && count == 0 && info.seq == sess.seq && absolute == sess.absolute;
+    if !unchanged {
+        if sess.region == 0 || sess.region_len < DISPLAY_REGION_HEADER as usize {
+            return Response::Error {
+                code: STATUS_BAD_STATE,
+            };
+        }
+        // SAFETY: live RW mapping owned by this session until DisplayClose.
+        let region =
+            unsafe { core::slice::from_raw_parts_mut(sess.region as *mut u8, sess.region_len) };
+        let bpp: usize = match mode {
+            DISPLAY_MODE_TEXT => 2,
+            DISPLAY_MODE_PIXELS => 4,
+            _ => 0,
+        };
+        if bpp != 0 {
+            for rect in rects.iter().take(rect_count) {
+                let rx = rect.x.min(info.width);
+                let ry = rect.y.min(info.height);
+                let rw = rect.width.min(info.width.saturating_sub(rx));
+                let rh = rect.height.min(info.height.saturating_sub(ry));
+                if rw == 0 || rh == 0 {
+                    continue;
+                }
+                let row_bytes = rw as usize * bpp;
+                for row in 0..rh {
+                    let sy = ry + row;
+                    let dst = DISPLAY_REGION_HEADER as usize
+                        + ((sy as usize) * (info.width as usize) + rx as usize) * bpp;
+                    if dst
+                        .checked_add(row_bytes)
+                        .map_or(true, |end| end > sess.region_len)
+                    {
+                        return Response::Error {
+                            code: STATUS_INTERNAL,
+                        };
+                    }
+                    let mut done = 0usize;
+                    while done < row_bytes {
+                        let want = (row_bytes - done).min(DISPLAY_READ_CHUNK);
+                        let request = display::VmmDisplayReadRequest {
+                            abi_version: display::DISPLAY_ABI_VERSION,
+                            seq: info.seq,
+                            x: rx,
+                            y: sy,
+                            width: rw,
+                            height: 1,
+                            offset: done as u32,
+                            reserved: 0,
+                        };
+                        let slice = &mut region[dst + done..dst + done + want];
+                        match display::vmm_display_read(sess.world, &request, slice) {
+                            Ok(n) if n as usize > 0 && n as usize <= want => {
+                                done += n as usize;
+                            }
+                            Ok(_) => {
+                                return Response::Error {
+                                    code: STATUS_INTERNAL,
+                                };
+                            }
+                            Err(error) => return map_display_error(error),
+                        }
+                    }
+                }
+            }
+        }
+        let mut header = DisplayRegionHeader::EMPTY;
+        header.mode = mode;
+        header.format = format;
+        header.flags = flags as u16;
+        header.seq = info.seq;
+        header.width = info.width;
+        header.height = info.height;
+        header.stride = info.stride;
+        header.cursor_x = info.cursor_x;
+        header.cursor_y = info.cursor_y;
+        header.rect_count = rect_count as u32;
+        header.rects = rects;
+        if write_region_header(region, &header).is_err() {
+            return Response::Error {
+                code: STATUS_INTERNAL,
+            };
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        let mut state = DAEMON.lock();
+        if let Some(slot) = state
+            .sessions
+            .iter_mut()
+            .find(|s| s.live && s.id == id && s.session == session_id)
+        {
+            slot.seq = info.seq;
+            slot.mode = mode;
+            slot.format = format;
+            slot.width = info.width;
+            slot.height = info.height;
+            slot.stride = info.stride;
+            slot.full_pending = false;
+            slot.absolute = absolute;
+        }
+    }
+    Response::DisplaySynced {
+        mode,
+        format,
+        flags,
+        rect_count: rect_count as u8,
+        seq: info.seq,
+        width: info.width,
+        height: info.height,
+        stride: info.stride,
+        cursor_x: info.cursor_x,
+        cursor_y: info.cursor_y,
+        rects,
+    }
+}
+
+/// `DisplayClose`: release a session (idempotent).
+fn daemon_display_close(id: u64, session_id: u32) -> Response {
+    let removed = {
+        let mut state = DAEMON.lock();
+        let Some(index) = state
+            .sessions
+            .iter()
+            .position(|s| s.live && s.id == id && s.session == session_id)
+        else {
+            return Response::Ok;
+        };
+        let sess = state.sessions[index];
+        state.sessions[index] = DisplaySession::EMPTY;
+        sess
+    };
+    display_region_release(removed.export, removed.region, removed.region_len);
+    Response::Ok
+}
+
+/// Releases every display session owned by a destroyed world.
+fn daemon_display_drop_world(id: u64) {
+    let mut dropped = [DisplaySession::EMPTY; MAX_DISPLAY_SESSIONS];
+    let mut count = 0usize;
+    {
+        let mut state = DAEMON.lock();
+        for slot in state.sessions.iter_mut() {
+            if slot.live && slot.id == id {
+                if count < MAX_DISPLAY_SESSIONS {
+                    dropped[count] = *slot;
+                    count += 1;
+                }
+                *slot = DisplaySession::EMPTY;
+            }
+        }
+    }
+    for sess in dropped.iter().take(count) {
+        display_region_release(sess.export, sess.region, sess.region_len);
+    }
+}
+
 /// Decodes one IPC payload and dispatches the request.
 fn daemon_handle_request(payload: &[u8]) -> Response {
     if payload.len() < HEADER_LEN {
@@ -2686,7 +3615,7 @@ fn daemon_handle_request(payload: &[u8]) -> Response {
     }
     let request = match Request::decode(&payload[..total]) {
         Ok(request) => request,
-        Err(DecodeError::InvalidName) => {
+        Err(DecodeError::InvalidName | DecodeError::InvalidPath) => {
             return Response::Error {
                 code: STATUS_INVALID_NAME,
             };
@@ -2706,6 +3635,20 @@ fn daemon_handle_request(payload: &[u8]) -> Response {
         Request::Resume { id } => daemon_resume(id),
         Request::ConsoleRead { id } => daemon_console_read(id),
         Request::ConsoleWrite { id, bytes } => daemon_console_write(id, bytes),
+        Request::DisplayInfo { id } => daemon_display_info(id),
+        Request::DisplayRead {
+            id,
+            seq,
+            x,
+            y,
+            width,
+            height,
+            offset,
+        } => daemon_display_read(id, seq, x, y, width, height, offset),
+        Request::DisplayInput { id, events } => daemon_display_input(id, events),
+        Request::DisplayOpen { id, port_path } => daemon_display_open(id, port_path),
+        Request::DisplaySync { id, session } => daemon_display_sync(id, session),
+        Request::DisplayClose { id, session } => daemon_display_close(id, session),
     }
 }
 
@@ -2758,7 +3701,10 @@ const SELFTEST_CONSOLE_MAX_POLLS: usize = 100_000;
 const SELFTEST_CONSOLE_SEEN_MAX: usize = 256;
 
 fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
 }
 
 /// Drains console output until `needle` appears or the bounded poll expires.
@@ -2780,8 +3726,7 @@ fn selftest_console_wait_for(id: u64, needle: &[u8]) -> bool {
                         seen_len -= drop;
                     }
                     let keep = n.min(seen.len());
-                    seen[seen_len..seen_len + keep]
-                        .copy_from_slice(&bytes[n - keep..n]);
+                    seen[seen_len..seen_len + keep].copy_from_slice(&bytes[n - keep..n]);
                     seen_len += keep;
                     if bytes_contain(&seen[..seen_len], needle) {
                         return true;
@@ -2790,9 +3735,7 @@ fn selftest_console_wait_for(id: u64, needle: &[u8]) -> bool {
             }
             _ => return false,
         }
-        if started != 0
-            && monotonic_ms().saturating_sub(started) > SELFTEST_CONSOLE_TIMEOUT_MS
-        {
+        if started != 0 && monotonic_ms().saturating_sub(started) > SELFTEST_CONSOLE_TIMEOUT_MS {
             return false;
         }
         let _ = call::sched_yield();

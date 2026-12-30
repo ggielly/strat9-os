@@ -348,6 +348,63 @@ pub const fn page_table_budget(mapped_top: u64) -> u64 {
     1 + pdpts + pds + 4
 }
 
+/// End of the VGA/legacy hole (`0xA0000..0xB0000`), reserved and never mapped.
+pub const VGA_HOLE_END: u64 = 0x000B_0000;
+
+/// Computes page-aligned `(start, len)` ranges of guest RAM not already
+/// covered by `identity`, excluding the VGA hole.
+///
+/// The loader maps the full RAM described by the E820 map so kernel
+/// allocations outside the initial identity window are backed by the
+/// second-level table; the VGA hole stays unmapped to keep the EPT trap.
+pub fn ram_fill_ranges(identity: &[IdentityRange], ram_bytes: u64) -> Vec<(u64, u64)> {
+    let page = super::mmu::PAGE_SIZE;
+    let ram_end = ram_bytes & !(page - 1);
+    if ram_end == 0 {
+        return Vec::new();
+    }
+    let mut covered: Vec<(u64, u64)> = identity
+        .iter()
+        .filter_map(|range| {
+            let start = range.start & !(page - 1);
+            let end = align_up(range.end().min(ram_end), page).ok()?;
+            (start < ram_end && end > start).then_some((start.min(ram_end), end))
+        })
+        .collect();
+    covered.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in covered {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    let mut out = Vec::new();
+    let mut cursor = 0u64;
+    for (start, end) in merged {
+        push_without_vga_hole(&mut out, cursor, start);
+        cursor = cursor.max(end);
+    }
+    push_without_vga_hole(&mut out, cursor, ram_end);
+    out
+}
+
+fn push_without_vga_hole(out: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    if end <= LOW_IDENTITY_END || start >= VGA_HOLE_END {
+        out.push((start, end - start));
+        return;
+    }
+    if start < LOW_IDENTITY_END {
+        out.push((start, LOW_IDENTITY_END - start));
+    }
+    if end > VGA_HOLE_END {
+        out.push((VGA_HOLE_END, end - VGA_HOLE_END));
+    }
+}
+
 /// Rounds `value` up to the next multiple of `align`.
 pub const fn align_up(value: u64, align: u64) -> Result<u64, LayoutError> {
     if align == 0 || !align.is_power_of_two() {
