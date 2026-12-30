@@ -737,6 +737,27 @@ impl GuestState {
     }
 }
 
+/// Decodes four PAE PDPTE entries from the 32 bytes at guest CR3.
+pub fn pdptes_from_bytes(bytes: &[u8; 32]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let mut index = 0;
+    while index < 4 {
+        let offset = index * 8;
+        out[index] = u64::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]);
+        index += 1;
+    }
+    out
+}
+
 /// Applies a completed port-I/O value to the guest accumulator.
 pub const fn apply_io_completion(rax: u64, value: u64, size: u8, is_in: bool) -> u64 {
     if !is_in {

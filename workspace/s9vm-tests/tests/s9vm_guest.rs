@@ -437,3 +437,12 @@ fn import_system_state_carries_lme_without_paging_at_slice_end() {
     assert_eq!(state.gdtr_limit, 0x7FF);
     assert_eq!(state.cs.selector, 0x1234);
 }
+#[test]
+fn pdptes_from_bytes_decodes_four_entries() {
+    let mut bytes = [0u8; 32];
+    for (i, chunk) in bytes.chunks_exact_mut(8).enumerate() {
+        chunk.copy_from_slice(&((0x1000u64 * (i as u64 + 1)) | 3).to_le_bytes());
+    }
+    let entries = guest::pdptes_from_bytes(&bytes);
+    assert_eq!(entries, [0x1003, 0x2003, 0x3003, 0x4003]);
+}

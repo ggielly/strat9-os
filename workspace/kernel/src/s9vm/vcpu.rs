@@ -732,6 +732,26 @@ impl Vcpu {
         self.pdpte_reload = false;
     }
 
+    /// Writes the cached PDPTEs into the loaded control block.
+    ///
+    /// # Safety
+    /// The control block must be loaded and the guest inactive.
+    pub unsafe fn write_pdptes(&mut self) -> Result<(), VcpuError> {
+        let fields = [
+            field::GUEST_PDPTE0,
+            field::GUEST_PDPTE1,
+            field::GUEST_PDPTE2,
+            field::GUEST_PDPTE3,
+        ];
+        // SAFETY: caller guarantees the block is loaded.
+        unsafe {
+            for (field_id, value) in fields.into_iter().zip(self.pdptes) {
+                self.control.write_u64(field_id, value)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Handles a VT-x control-register exit for CR0/CR4 writes.
     ///
     /// # Safety

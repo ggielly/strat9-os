@@ -1812,20 +1812,15 @@ const fn is_resumable(class: ExitClass) -> bool {
 
 fn load_guest_pdptes(memory: &WorldMemory, cr3: u64) -> [u64; 4] {
     let base = cr3 & !0x1F;
-    let mut out = [0u64; 4];
-    for (index, entry) in out.iter_mut().enumerate() {
-        let mut bytes = [0u8; 8];
-        for (offset, byte) in bytes.iter_mut().enumerate() {
-            let gpa = base + (index as u64) * 8 + offset as u64;
-            let Some(hpa) = memory.translate(gpa) else {
-                return [0; 4];
-            };
-            // SAFETY: HHDM maps the translated guest frame.
-            *byte = unsafe { *(crate::memory::phys_to_virt(hpa) as *const u8) };
-        }
-        *entry = u64::from_le_bytes(bytes);
+    let mut bytes = [0u8; 32];
+    for (offset, byte) in bytes.iter_mut().enumerate() {
+        let Some(hpa) = memory.translate(base + offset as u64) else {
+            return [0; 4];
+        };
+        // SAFETY: HHDM maps the translated guest frame.
+        *byte = unsafe { *(crate::memory::phys_to_virt(hpa) as *const u8) };
     }
-    out
+    crate::s9vm::guest::pdptes_from_bytes(&bytes)
 }
 
 fn regs_from_guest(guest: &GuestState, base: &VmmRegs) -> VmmRegs {
@@ -2164,6 +2159,11 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
                         .unwrap_or([0; 4])
                 };
                 hardware.set_pdptes(pdptes);
+                // SAFETY: the control block is loaded and the guest inactive.
+                if let Err(error) = unsafe { hardware.write_pdptes() } {
+                    result = Err(RunError::Hardware(error));
+                    break;
+                }
             }
             // An event still waiting for injection would be lost by the next
             // `configure`, so the slice only ends once it has been delivered.

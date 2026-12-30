@@ -480,6 +480,18 @@ impl HwVcpu {
         }
     }
 
+    /// Writes cached PDPTEs into the loaded control block.
+    ///
+    /// # Safety
+    /// VT-x: the control block must be loaded and the guest inactive.
+    pub unsafe fn write_pdptes(&mut self) -> Result<(), VcpuError> {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.write_pdptes() },
+            Self::Svm(_) => Ok(()),
+        }
+    }
+
     /// Queues `#UD` for the next entry without changing guest RIP.
     ///
     /// # Safety

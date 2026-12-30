@@ -833,6 +833,27 @@ fn run_guest(
     }
 }
 
+fn read_guest_pdptes(
+    pages: &[(u64, &PhysFrame)],
+    cr3: u64,
+) -> Result<[u64; 4], SelftestError> {
+    let base = cr3 & !0x1F;
+    let page = base & !0xFFF;
+    let offset = (base - page) as usize;
+    let frame = pages
+        .iter()
+        .find(|(gpa, _)| *gpa == page)
+        .map(|(_, frame)| *frame)
+        .ok_or(SelftestError::BadExit("cr transition CR3 page"))?;
+    let hpa = frame.start_address.as_u64() + offset as u64;
+    let mut bytes = [0u8; 32];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        // SAFETY: HHDM maps the allocated frame.
+        *byte = unsafe { *((crate::memory::phys_to_virt(hpa) as *const u8).add(index)) };
+    }
+    Ok(crate::s9vm::guest::pdptes_from_bytes(&bytes))
+}
+
 fn run_cr_transition(caps: &HwCaps) -> Result<(), SelftestError> {
     let gdt = alloc_frame()?;
     let pml4 = alloc_frame()?;
@@ -931,6 +952,12 @@ fn run_cr_transition(caps: &HwCaps) -> Result<(), SelftestError> {
         if class == ExitClass::ControlRegister {
             // SAFETY: block loaded, guest inactive.
             if unsafe { vcpu.handle_cr_exit(exit.qualification, exit.instruction_length) }? {
+                if vcpu.pdpte_reload_pending() {
+                    let pdptes = read_guest_pdptes(&pages, vcpu.guest().cr3)?;
+                    vcpu.set_pdptes(pdptes);
+                    // SAFETY: block loaded, guest inactive.
+                    unsafe { vcpu.write_pdptes()? };
+                }
                 continue;
             }
         }
