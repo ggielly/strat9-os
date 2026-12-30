@@ -356,6 +356,40 @@ impl Device {
         self.release_module_credit();
     }
 
+    /// Tear down the subtree rooted at this device: children first, then
+    /// quiesce -> detach -> remove for the parent. This is the safe DFS order
+    /// used by hotplug removal.
+    pub fn teardown(&self) -> Result<(), DeviceError> {
+        for child in self.children() {
+            child.teardown()?;
+        }
+        match self.state() {
+            DeviceState::Removed | DeviceState::Failed | DeviceState::Created => return Ok(()),
+            DeviceState::Active => {
+                self.quiesce()?;
+                self.finish_quiesce()?;
+            }
+            DeviceState::Quiescing => self.finish_quiesce()?,
+            DeviceState::Starting => {
+                self.fail();
+                return Ok(());
+            }
+            DeviceState::Detached => {
+                let _ = self.remove();
+                return Ok(());
+            }
+            DeviceState::Bound => {
+                self.detach()?;
+                let _ = self.remove();
+                return Ok(());
+            }
+        }
+        if self.state() == DeviceState::Detached {
+            let _ = self.remove();
+        }
+        Ok(())
+    }
+
     pub fn resources(&self) -> DeviceResources {
         self.resources.lock().clone()
     }
