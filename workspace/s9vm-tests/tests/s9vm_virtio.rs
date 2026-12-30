@@ -588,3 +588,22 @@ fn gpa_range_valid_accepts_a_range_ending_on_a_page_boundary() {
     assert!(memory.gpa_range_valid(last_page, 0x1000));
     assert!(!memory.gpa_range_valid(last_page, 0x1001));
 }
+
+#[test]
+fn split_queue_cursors_roundtrip_and_reject_incoherent_values() {
+    let mut queue = SplitQueue::new(8, 0x1000, 0x2000, 0x3000).expect("aligned queue");
+    assert_eq!(queue.cursors(), (0, 0));
+    assert!(queue.set_cursors(5, 2));
+    assert_eq!(queue.cursors(), (5, 2));
+    // Wrapping indexes stay coherent while at most `size` entries are in flight.
+    assert!(queue.set_cursors(1, 0xFFFF));
+    assert_eq!(queue.cursors(), (1, 0xFFFF));
+    // last_used ahead of last_avail by more than the queue size is rejected
+    // without changing the stored cursors.
+    assert!(!queue.set_cursors(0, 1));
+    assert_eq!(queue.cursors(), (1, 0xFFFF));
+    assert!(queue.set_cursors(0, 0xFFFF));
+    assert_eq!(queue.cursors(), (0, 0xFFFF));
+    assert!(!queue.set_cursors(0, 4));
+    assert_eq!(queue.cursors(), (0, 0xFFFF));
+}

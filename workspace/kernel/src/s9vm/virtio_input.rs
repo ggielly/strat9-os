@@ -41,8 +41,10 @@
 use alloc::{collections::VecDeque, vec::Vec};
 
 use super::virtio::{
-    apply_status, Descriptor, DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState,
-    SplitQueue,
+    apply_status, decode_queue_snapshot, decode_snapshot_header, decode_transport,
+    encode_queue_snapshot, encode_snapshot_header, encode_transport, snap_u32, snap_u64,
+    Descriptor, DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState, SnapshotReader,
+    SplitQueue, TransportState, SNAPSHOT_KIND_INPUT,
 };
 
 // ---------------------------------------------------------------------------
@@ -57,6 +59,8 @@ pub const VERSION: u32 = 2;
 pub const DEVICE_ID: u32 = 18;
 /// Transport vendor identifier (strat9).
 pub const VENDOR_ID: u32 = 0x5354;
+/// Feature offer advertised by this device.
+const FEATURE_OFFER: u64 = (feature_hi::VERSION_1 as u64) << 32;
 /// Highest queue size advertised by the device.
 pub const QUEUE_NUM_MAX: u16 = 256;
 
@@ -899,14 +903,14 @@ impl VirtioInput {
     /// Serialises the device configuration, transport/queue state and pending
     /// events.
     ///
-    /// Layout (little-endian): name and serial length-prefixed bytes, ids
-    /// (four u16), prop_bits, the three 128-byte event bitmaps, select and
-    /// subsel, status/feature_select/queue_select/interrupt_status (u32),
-    /// feature triple (u64), event/status `QueueState`s (`num` u16,
-    /// `desc`/`avail`/`used` u64, `ready` u8), event count (u32) with 8-byte
-    /// events, then dropped/delivered counters (u64 each).
+    /// Layout (little-endian): `S9DV` header, name and serial length-prefixed
+    /// bytes, ids (four u16), prop_bits, the three 128-byte event bitmaps,
+    /// select and subsel, transport/feature block, event/status `QueueState`s
+    /// with split-queue cursors, event count (u32) with 8-byte events, then
+    /// dropped/delivered counters (u64 each).
     pub fn snapshot_state(&self) -> Vec<u8> {
         let mut out = Vec::new();
+        encode_snapshot_header(&mut out, SNAPSHOT_KIND_INPUT);
         let name = self.name.as_bytes();
         let name_len = core::cmp::min(name.len(), 255);
         out.push(name_len as u8);
@@ -925,13 +929,19 @@ impl VirtioInput {
         out.extend_from_slice(&self.abs_bits);
         out.push(self.select);
         out.push(self.subsel);
-        snap_u32(&mut out, self.status);
-        snap_u32(&mut out, self.feature_select);
-        snap_u32(&mut out, self.queue_select);
-        snap_u32(&mut out, self.interrupt_status);
-        encode_features(&mut out, &self.features);
-        encode_queue(&mut out, &self.eventq);
-        encode_queue(&mut out, &self.statusq);
+        encode_transport(
+            &mut out,
+            &TransportState {
+                status: self.status,
+                features: self.features,
+                feature_select: self.feature_select,
+                queue_select: self.queue_select,
+                interrupt_status: self.interrupt_status,
+                config_generation: 0,
+            },
+        );
+        encode_queue_snapshot(&mut out, &self.eventq, self.event_queue.as_ref());
+        encode_queue_snapshot(&mut out, &self.statusq, self.status_queue.as_ref());
         snap_u32(&mut out, self.events.len() as u32);
         for event in &self.events {
             out.extend_from_slice(&event.encode());
@@ -997,118 +1007,15 @@ fn write_chain_flat<M: QueueMemory + ?Sized>(
     written
 }
 
-struct SnapshotReader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> SnapshotReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(len)?;
-        let slice = self.bytes.get(self.pos..end)?;
-        self.pos = end;
-        Some(slice)
-    }
-
-    fn u8(&mut self) -> Option<u8> {
-        Some(self.take(1)?[0])
-    }
-
-    fn bool(&mut self) -> Option<bool> {
-        match self.u8()? {
-            0 => Some(false),
-            1 => Some(true),
-            _ => None,
-        }
-    }
-
-    fn u16(&mut self) -> Option<u16> {
-        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
-    }
-
-    fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-    }
-
-    fn u64(&mut self) -> Option<u64> {
-        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
-    }
-
-    fn done(&self) -> bool {
-        self.pos == self.bytes.len()
-    }
-}
-
-fn snap_u32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn snap_u64(out: &mut Vec<u8>, value: u64) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn encode_features(out: &mut Vec<u8>, features: &DeviceFeatures) {
-    snap_u64(out, features.device());
-    snap_u64(out, features.driver());
-    snap_u64(out, features.negotiated());
-}
-
-fn parse_features(reader: &mut SnapshotReader<'_>) -> Option<DeviceFeatures> {
-    let device = reader.u64()?;
-    let driver = reader.u64()?;
-    let negotiated = reader.u64()?;
-    if device != u64::from(feature_hi::VERSION_1) << 32 {
-        return None;
-    }
-    if negotiated != 0 && negotiated != driver & device {
-        return None;
-    }
-    let mut features = DeviceFeatures::new(device);
-    features.write_driver_word(0, driver as u32);
-    features.write_driver_word(1, (driver >> 32) as u32);
-    if negotiated != 0 && features.negotiate().ok()? != negotiated {
-        return None;
-    }
-    Some(features)
-}
-
-fn encode_queue(out: &mut Vec<u8>, state: &QueueState) {
-    out.extend_from_slice(&state.num.to_le_bytes());
-    snap_u64(out, state.desc);
-    snap_u64(out, state.avail);
-    snap_u64(out, state.used);
-    out.push(u8::from(state.ready));
-}
-
-fn parse_queue(reader: &mut SnapshotReader<'_>) -> Option<QueueState> {
-    let num = reader.u16()?;
-    let desc = reader.u64()?;
-    let avail = reader.u64()?;
-    let used = reader.u64()?;
-    let ready = reader.bool()?;
-    if num != 0 {
-        let mut probe = QueueState::default();
-        probe.set_num(num).ok()?;
-    }
-    Some(QueueState {
-        num,
-        desc,
-        avail,
-        used,
-        ready,
-    })
-}
-
 fn decode_input_snapshot(
     bytes: &[u8],
     expected_name: &'static str,
     expected_serial: &'static str,
 ) -> Option<VirtioInput> {
     let mut reader = SnapshotReader::new(bytes);
+    if !decode_snapshot_header(&mut reader, SNAPSHOT_KIND_INPUT) {
+        return None;
+    }
     let name_len = usize::from(reader.u8()?);
     let name = reader.take(name_len)?;
     if name != expected_name.as_bytes() {
@@ -1131,19 +1038,12 @@ fn decode_input_snapshot(
     let abs_bits: [u8; CONFIG_BITMAP_BYTES] = reader.take(CONFIG_BITMAP_BYTES)?.try_into().ok()?;
     let select = reader.u8()?;
     let subsel = reader.u8()?;
-    let status = reader.u32()?;
-    let feature_select = reader.u32()?;
-    if feature_select > 1 {
+    let transport = decode_transport(&mut reader, FEATURE_OFFER)?;
+    if transport.config_generation != 0 {
         return None;
     }
-    let queue_select = reader.u32()?;
-    if queue_select > 1 {
-        return None;
-    }
-    let interrupt_status = reader.u32()?;
-    let features = parse_features(&mut reader)?;
-    let eventq = parse_queue(&mut reader)?;
-    let statusq = parse_queue(&mut reader)?;
+    let (eventq, event_queue) = decode_queue_snapshot(&mut reader)?;
+    let (statusq, status_queue) = decode_queue_snapshot(&mut reader)?;
     let event_count = reader.u32()? as usize;
     if event_count > EVENT_CAPACITY {
         return None;
@@ -1158,8 +1058,6 @@ fn decode_input_snapshot(
     if !reader.done() {
         return None;
     }
-    let event_queue = eventq.split().ok();
-    let status_queue = statusq.split().ok();
     Some(VirtioInput {
         name: expected_name,
         serial: expected_serial,
@@ -1170,11 +1068,11 @@ fn decode_input_snapshot(
         abs_bits,
         select,
         subsel,
-        status,
-        features,
-        feature_select,
-        queue_select,
-        interrupt_status,
+        status: transport.status,
+        features: transport.features,
+        feature_select: transport.feature_select,
+        queue_select: transport.queue_select,
+        interrupt_status: transport.interrupt_status,
         eventq,
         statusq,
         event_queue,

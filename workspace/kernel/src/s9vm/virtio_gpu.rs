@@ -44,8 +44,10 @@
 use alloc::vec::Vec;
 
 use super::virtio::{
-    apply_status, Descriptor, DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState,
-    SplitQueue,
+    apply_status, decode_queue_snapshot, decode_snapshot_header, decode_transport,
+    encode_queue_snapshot, encode_snapshot_header, encode_transport, snap_u32, snap_u64,
+    Descriptor, DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState, SnapshotReader,
+    SplitQueue, TransportState, SNAPSHOT_KIND_GPU,
 };
 
 // ---------------------------------------------------------------------------
@@ -60,6 +62,8 @@ pub const VERSION: u32 = 2;
 pub const DEVICE_ID: u32 = 16;
 /// Transport vendor identifier (strat9).
 pub const VENDOR_ID: u32 = 0x5354;
+/// Feature offer advertised by this device.
+const FEATURE_OFFER: u64 = (feature_hi::VERSION_1 as u64) << 32;
 /// Highest queue size advertised by the device.
 pub const QUEUE_NUM_MAX: u16 = 256;
 
@@ -382,29 +386,33 @@ impl VirtioGpu {
         core::mem::take(&mut self.pending_flushes)
     }
 
-    /// Serialises transport state, scanout, resources/backings and pending
+    /// Serialises transport/queue state, scanout, resources/backings and pending
     /// transfers/flushes.
     ///
-    /// Layout (little-endian): `status`, `feature_select`, `queue_select`,
-    /// `interrupt_status`, `config_generation`, `events_read` (u32 each),
-    /// feature triple (device/driver/negotiated u64), control and cursor
-    /// `QueueState`s (`num` u16, `desc`/`avail`/`used` u64, `ready` u8),
-    /// scanout width/height (u32), scanout-resource flag + id, total resource
-    /// bytes (u64), resource count (u32) and resources (id/format/width/
-    /// height u32, byte_size u64, backing count u32, entries addr u64 + len
-    /// u32), pending transfer count + entries (resource_id, rect x/y/w/h,
+    /// Layout (little-endian): `S9DV` header, transport/feature block,
+    /// `events_read`, control and cursor `QueueState`s with split-queue
+    /// cursors, scanout width/height (u32), scanout-resource flag + id, total
+    /// resource bytes (u64), resource count (u32) and resources (id/format/
+    /// width/height u32, byte_size u64, backing count u32, entries addr u64 +
+    /// len u32), pending transfer count + entries (resource_id, rect x/y/w/h,
     /// offset u64), pending flush count + entries (resource_id, rect).
     pub fn snapshot_state(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        snap_u32(&mut out, self.status);
-        snap_u32(&mut out, self.feature_select);
-        snap_u32(&mut out, self.queue_select);
-        snap_u32(&mut out, self.interrupt_status);
-        snap_u32(&mut out, self.config_generation);
+        encode_snapshot_header(&mut out, SNAPSHOT_KIND_GPU);
+        encode_transport(
+            &mut out,
+            &TransportState {
+                status: self.status,
+                features: self.features,
+                feature_select: self.feature_select,
+                queue_select: self.queue_select,
+                interrupt_status: self.interrupt_status,
+                config_generation: self.config_generation,
+            },
+        );
         snap_u32(&mut out, self.events_read);
-        encode_features(&mut out, &self.features);
-        encode_queue(&mut out, &self.control);
-        encode_queue(&mut out, &self.cursor);
+        encode_queue_snapshot(&mut out, &self.control, self.control_queue.as_ref());
+        encode_queue_snapshot(&mut out, &self.cursor, self.cursor_queue.as_ref());
         snap_u32(&mut out, self.scanout_width);
         snap_u32(&mut out, self.scanout_height);
         match self.scanout_resource {
@@ -1056,129 +1064,15 @@ fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
     }
 }
 
-struct SnapshotReader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> SnapshotReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(len)?;
-        let slice = self.bytes.get(self.pos..end)?;
-        self.pos = end;
-        Some(slice)
-    }
-
-    fn u8(&mut self) -> Option<u8> {
-        Some(self.take(1)?[0])
-    }
-
-    fn bool(&mut self) -> Option<bool> {
-        match self.u8()? {
-            0 => Some(false),
-            1 => Some(true),
-            _ => None,
-        }
-    }
-
-    fn u16(&mut self) -> Option<u16> {
-        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
-    }
-
-    fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-    }
-
-    fn u64(&mut self) -> Option<u64> {
-        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
-    }
-
-    fn done(&self) -> bool {
-        self.pos == self.bytes.len()
-    }
-}
-
-fn snap_u32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn snap_u64(out: &mut Vec<u8>, value: u64) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn encode_features(out: &mut Vec<u8>, features: &DeviceFeatures) {
-    snap_u64(out, features.device());
-    snap_u64(out, features.driver());
-    snap_u64(out, features.negotiated());
-}
-
-fn parse_features(reader: &mut SnapshotReader<'_>) -> Option<DeviceFeatures> {
-    let device = reader.u64()?;
-    let driver = reader.u64()?;
-    let negotiated = reader.u64()?;
-    if device != u64::from(feature_hi::VERSION_1) << 32 {
-        return None;
-    }
-    if negotiated != 0 && negotiated != driver & device {
-        return None;
-    }
-    let mut features = DeviceFeatures::new(device);
-    features.write_driver_word(0, driver as u32);
-    features.write_driver_word(1, (driver >> 32) as u32);
-    if negotiated != 0 && features.negotiate().ok()? != negotiated {
-        return None;
-    }
-    Some(features)
-}
-
-fn encode_queue(out: &mut Vec<u8>, state: &QueueState) {
-    out.extend_from_slice(&state.num.to_le_bytes());
-    snap_u64(out, state.desc);
-    snap_u64(out, state.avail);
-    snap_u64(out, state.used);
-    out.push(u8::from(state.ready));
-}
-
-fn parse_queue(reader: &mut SnapshotReader<'_>) -> Option<QueueState> {
-    let num = reader.u16()?;
-    let desc = reader.u64()?;
-    let avail = reader.u64()?;
-    let used = reader.u64()?;
-    let ready = reader.bool()?;
-    if num != 0 {
-        let mut probe = QueueState::default();
-        probe.set_num(num).ok()?;
-    }
-    Some(QueueState {
-        num,
-        desc,
-        avail,
-        used,
-        ready,
-    })
-}
-
 fn decode_gpu_snapshot(bytes: &[u8]) -> Option<VirtioGpu> {
     let mut reader = SnapshotReader::new(bytes);
-    let status = reader.u32()?;
-    let feature_select = reader.u32()?;
-    if feature_select > 1 {
+    if !decode_snapshot_header(&mut reader, SNAPSHOT_KIND_GPU) {
         return None;
     }
-    let queue_select = reader.u32()?;
-    if queue_select > 1 {
-        return None;
-    }
-    let interrupt_status = reader.u32()?;
-    let config_generation = reader.u32()?;
+    let transport = decode_transport(&mut reader, FEATURE_OFFER)?;
     let events_read = reader.u32()?;
-    let features = parse_features(&mut reader)?;
-    let control = parse_queue(&mut reader)?;
-    let cursor = parse_queue(&mut reader)?;
+    let (control, control_queue) = decode_queue_snapshot(&mut reader)?;
+    let (cursor, cursor_queue) = decode_queue_snapshot(&mut reader)?;
     let scanout_width = reader.u32()?;
     let scanout_height = reader.u32()?;
     if scanout_width == 0
@@ -1326,15 +1220,13 @@ fn decode_gpu_snapshot(bytes: &[u8]) -> Option<VirtioGpu> {
     if !reader.done() {
         return None;
     }
-    let control_queue = control.split().ok();
-    let cursor_queue = cursor.split().ok();
     Some(VirtioGpu {
-        status,
-        features,
-        feature_select,
-        queue_select,
-        interrupt_status,
-        config_generation,
+        status: transport.status,
+        features: transport.features,
+        feature_select: transport.feature_select,
+        queue_select: transport.queue_select,
+        interrupt_status: transport.interrupt_status,
+        config_generation: transport.config_generation,
         events_read,
         control,
         cursor,

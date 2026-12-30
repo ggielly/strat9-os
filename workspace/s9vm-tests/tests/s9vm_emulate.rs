@@ -2921,22 +2921,71 @@ fn device_state_snapshot_roundtrips() {
     assert!(!restored.restore_state(&snapshot[..snapshot.len() - 1]));
 }
 
-/// Rewrites an S9DEVS4 snapshot as a legacy S9DEVS3 blob: first 14 slices,
-/// with the VGA and keyboard slices truncated to their legacy lengths.
+/// Reads a little-endian u32 and advances `pos`.
+fn test_read_u32(bytes: &[u8], pos: &mut usize) -> u32 {
+    let value = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap());
+    *pos += 4;
+    value
+}
+
+/// Reads a length-prefixed byte blob and advances `pos`.
+fn test_read_blob<'a>(bytes: &'a [u8], pos: &mut usize) -> &'a [u8] {
+    let len = test_read_u32(bytes, pos) as usize;
+    let slice = &bytes[*pos..*pos + len];
+    *pos += len;
+    slice
+}
+
+/// Rewrites an S9DEVS4 snapshot as a legacy S9DEVS3 blob: inline disk/RNG/PFN
+/// fields and the first 14 slices, with the VGA and keyboard slices truncated
+/// to their legacy lengths.
 fn legacy_s9devs3_from_s9devs4(snapshot: &[u8]) -> Vec<u8> {
     assert_eq!(&snapshot[..8], b"S9DEVS4\0");
-    let disk_len = u32::from_le_bytes(snapshot[9..13].try_into().unwrap()) as usize;
-    let mut cursor = 13 + disk_len + 8 + 4 + 8;
-    let pfn_count = u32::from_le_bytes(snapshot[cursor..cursor + 4].try_into().unwrap()) as usize;
-    cursor += 4 + pfn_count * 4;
+    let mut modern = 8usize;
+    let blk = test_read_blob(snapshot, &mut modern);
+    let rng = test_read_blob(snapshot, &mut modern);
+    let balloon = test_read_blob(snapshot, &mut modern);
+    let extra_count_pos = modern;
+    assert_eq!(test_read_u32(snapshot, &mut modern), 18);
+
+    // Block blob: header(6) + read_only(1) + transport(44) + queue(31) +
+    // completed(4) + last_status(1) + disk length + disk.
+    let read_only = blk[6];
+    let disk_len_at = 6 + 1 + 44 + 31 + 4 + 1;
+    let disk_len = u32::from_le_bytes(blk[disk_len_at..disk_len_at + 4].try_into().unwrap()) as usize;
+    let disk = &blk[disk_len_at + 4..disk_len_at + 4 + disk_len];
+
+    // RNG blob: header(6) + transport(44) + queue(31) + state(8) +
+    // completed(4) + bytes(8).
+    let rng_at = 6 + 44 + 31;
+    let rng_state = u64::from_le_bytes(rng[rng_at..rng_at + 8].try_into().unwrap());
+    let rng_completed = u32::from_le_bytes(rng[rng_at + 8..rng_at + 12].try_into().unwrap());
+    let rng_bytes = u64::from_le_bytes(rng[rng_at + 12..rng_at + 20].try_into().unwrap());
+
+    // Balloon blob: header(6) + transport(44) + two queues(62) +
+    // completed(4) + count(4) + PFNs.
+    let mut bp = 6 + 44 + 31 + 31 + 4;
+    let pfn_count = test_read_u32(balloon, &mut bp) as usize;
+    let mut pfns = Vec::with_capacity(pfn_count);
+    for _ in 0..pfn_count {
+        pfns.push(test_read_u32(balloon, &mut bp));
+    }
+
     let mut out = Vec::new();
-    out.extend_from_slice(&snapshot[..cursor]);
+    out.extend_from_slice(b"S9DEVS3\0");
+    out.push(read_only);
+    out.extend_from_slice(&(disk.len() as u32).to_le_bytes());
+    out.extend_from_slice(disk);
+    out.extend_from_slice(&rng_state.to_le_bytes());
+    out.extend_from_slice(&rng_completed.to_le_bytes());
+    out.extend_from_slice(&rng_bytes.to_le_bytes());
+    out.extend_from_slice(&(pfns.len() as u32).to_le_bytes());
+    for pfn in pfns {
+        out.extend_from_slice(&pfn.to_le_bytes());
+    }
     out.extend_from_slice(&14u32.to_le_bytes());
-    let mut pos = cursor + 4;
     for index in 0..14 {
-        let len = u32::from_le_bytes(snapshot[pos..pos + 4].try_into().unwrap()) as usize;
-        let slice = &snapshot[pos + 4..pos + 4 + len];
-        pos += 4 + len;
+        let slice = test_read_blob(snapshot, &mut modern);
         let slice = if index == 8 && slice.len() > 96 {
             &slice[..96]
         } else if index == 9 && slice.len() > 57 {
@@ -2947,7 +2996,7 @@ fn legacy_s9devs3_from_s9devs4(snapshot: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&(slice.len() as u32).to_le_bytes());
         out.extend_from_slice(slice);
     }
-    out[..8].copy_from_slice(b"S9DEVS3\0");
+    let _ = extra_count_pos;
     out
 }
 
@@ -2995,22 +3044,31 @@ fn device_state_snapshot_rejects_forged_headers_without_panic() {
     let mut bad_magic = snapshot.clone();
     bad_magic[0] = b'X';
     assert!(!devices.restore_state(&bad_magic));
-    let mut bad_disk_len = snapshot.clone();
-    bad_disk_len[9..13].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert!(!devices.restore_state(&bad_disk_len));
+    let mut bad_blob_len = snapshot.clone();
+    bad_blob_len[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(!devices.restore_state(&bad_blob_len));
 
-    let disk_len = u32::from_le_bytes(snapshot[9..13].try_into().unwrap()) as usize;
-    let mut cursor = 13 + disk_len + 8 + 4 + 8;
-    let pfn_count = u32::from_le_bytes(snapshot[cursor..cursor + 4].try_into().unwrap()) as usize;
-    cursor += 4 + pfn_count * 4;
+    let mut cursor = 8usize;
+    let mut blob_ranges = Vec::new();
+    for _ in 0..3 {
+        let start = cursor;
+        let _ = test_read_blob(&snapshot, &mut cursor);
+        blob_ranges.push((start, cursor));
+    }
+    let extra_count = test_read_u32(&snapshot, &mut cursor) as usize;
+    assert_eq!(extra_count, 18);
     let mut bad_extra_count = snapshot.clone();
-    bad_extra_count[cursor..cursor + 4].copy_from_slice(&19u32.to_le_bytes());
+    bad_extra_count[cursor - 4..cursor].copy_from_slice(&19u32.to_le_bytes());
     assert!(!devices.restore_state(&bad_extra_count));
-    let first_slice_len = cursor + 4;
+    let first_slice_len = cursor;
     let mut bad_slice_len = snapshot.clone();
     bad_slice_len[first_slice_len..first_slice_len + 4]
         .copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(!devices.restore_state(&bad_slice_len));
+    let mut bad_blob_magic = snapshot.clone();
+    let blk_start = blob_ranges[0].0 + 4;
+    bad_blob_magic[blk_start] = b'X';
+    assert!(!devices.restore_state(&bad_blob_magic));
 }
 
 /// Emulated guest MMIO write of 1, 2 or 4 bytes to a PCI BAR.

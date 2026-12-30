@@ -923,182 +923,233 @@ impl Devices {
     }
 
     /// Serialises the mutable device state (block disk, RNG generator, balloon
-    /// page set, legacy peripherals and display/input models) into one opaque
-    /// blob for snapshot/migration.
-    ///
-    /// `S9DEVS4` layout: magic `S9DEVS4\0` (8 bytes), block read-only byte,
-    /// disk length (u32 LE) + bytes, RNG state (u64/u32/u64), functioning
-    /// PFN count (u32) + PFNs (u32 each), extra slice count (u32, 18) then for
-    /// each slice a length-prefixed byte string: console, net, vsock, hpet,
-    /// rtc, pic, pit, uart, vga (866-byte extended state), keyboard (57-byte
-    /// prefix + mouse), fdc, fw_cfg, ioapic, pci, vbe, virtio-gpu,
-    /// virtio-keyboard, virtio-tablet.
-    pub fn snapshot_state(&self) -> Vec<u8> {
-        let disk = self.blk.disk();
-        let (rng_state, rng_completed, rng_bytes) = self.rng.snapshot_state();
-        let pfns = self.balloon.ballooned_pfns();
-        let extras = [
-            self.console.snapshot_state(),
-            self.net.snapshot_state(),
-            self.vsock.snapshot_state(),
-            self.hpet.snapshot_state(),
-            self.rtc.snapshot_state(),
-            self.pic.snapshot_state(),
-            self.pit.snapshot_state(),
-            self.uart.snapshot_state(),
-            self.vga.snapshot_state(),
-            self.keyboard.snapshot_state(),
-            self.fdc.snapshot_state(),
-            self.fw_cfg.snapshot_state(),
-            self.ioapic.snapshot_state(),
-            self.pci.snapshot_state(),
-            self.vbe.snapshot_state(),
-            self.virtio_gpu.snapshot_state(),
-            self.virtio_keyboard.snapshot_state(),
-            self.virtio_tablet.snapshot_state(),
-        ];
-        let mut capacity = 8 + 1 + 4 + disk.len() + 8 + 4 + 8 + 4 + pfns.len() * 4 + 4;
-        for extra in &extras {
-            capacity += 4 + extra.len();
-        }
-        let mut out = Vec::with_capacity(capacity);
-        out.extend_from_slice(b"S9DEVS4\0");
-        out.push(u8::from(self.blk.read_only()));
-        out.extend_from_slice(&(disk.len() as u32).to_le_bytes());
-        out.extend_from_slice(disk);
-        out.extend_from_slice(&rng_state.to_le_bytes());
-        out.extend_from_slice(&rng_completed.to_le_bytes());
-        out.extend_from_slice(&rng_bytes.to_le_bytes());
-        out.extend_from_slice(&(pfns.len() as u32).to_le_bytes());
-        for pfn in pfns {
-            out.extend_from_slice(&pfn.to_le_bytes());
-        }
-        out.extend_from_slice(&(extras.len() as u32).to_le_bytes());
-        for extra in &extras {
-            out.extend_from_slice(&(extra.len() as u32).to_le_bytes());
-            out.extend_from_slice(extra);
-        }
-        out
+/// page set, legacy peripherals and display/input models) into one opaque
+/// blob for snapshot/migration.
+///
+/// `S9DEVS4` layout: magic `S9DEVS4\0` (8 bytes), length-prefixed blobs for
+/// block, RNG and balloon (each carrying its transport, queues, cursors and
+/// business state), then extra slice count (u32, 18) and length-prefixed
+/// slices: console, net, vsock, hpet, rtc, pic, pit, uart, vga, keyboard,
+/// fdc, fw_cfg, ioapic, pci, vbe, virtio-gpu, virtio-keyboard, virtio-tablet.
+pub fn snapshot_state(&self) -> Vec<u8> {
+    let blobs = [
+        self.blk.snapshot_state(),
+        self.rng.snapshot_state(),
+        self.balloon.snapshot_state(),
+    ];
+    let extras = [
+        self.console.snapshot_state(),
+        self.net.snapshot_state(),
+        self.vsock.snapshot_state(),
+        self.hpet.snapshot_state(),
+        self.rtc.snapshot_state(),
+        self.pic.snapshot_state(),
+        self.pit.snapshot_state(),
+        self.uart.snapshot_state(),
+        self.vga.snapshot_state(),
+        self.keyboard.snapshot_state(),
+        self.fdc.snapshot_state(),
+        self.fw_cfg.snapshot_state(),
+        self.ioapic.snapshot_state(),
+        self.pci.snapshot_state(),
+        self.vbe.snapshot_state(),
+        self.virtio_gpu.snapshot_state(),
+        self.virtio_keyboard.snapshot_state(),
+        self.virtio_tablet.snapshot_state(),
+    ];
+    let mut capacity = 8 + 4 + 4;
+    for blob in &blobs {
+        capacity += 4 + blob.len();
     }
-
-    /// Restores a blob produced by [`Self::snapshot_state`].
-    ///
-    /// Accepts `S9DEVS4` (18 extra slices) and the legacy `S9DEVS3` format
-    /// (14 slices, no VBE/mouse/virtio-gpu/virtio-input and a zero DAC
-    /// palette): a legacy blob restores the legacy devices and resets the
-    /// newer display/input models to their defaults.
-    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
-        if bytes.len() < 8 + 1 + 4 {
-            return false;
-        }
-        let (legacy, expected_extras) = if &bytes[..8] == b"S9DEVS4\0" {
-            (false, 18usize)
-        } else if &bytes[..8] == b"S9DEVS3\0" {
-            (true, 14usize)
-        } else {
-            return false;
-        };
-        let read_only = bytes[8] != 0;
-        let disk_len = u32::from_le_bytes(bytes[9..13].try_into().unwrap_or([0; 4])) as usize;
-        let mut cursor = 13usize;
-        let Some(disk_end) = cursor.checked_add(disk_len) else {
-            return false;
-        };
-        if disk_end > bytes.len() || disk_len != self.blk.disk().len() {
-            return false;
-        }
-        let disk = &bytes[cursor..disk_end];
-        cursor = disk_end;
-        if bytes.len() < cursor + 8 + 4 + 8 + 4 {
-            return false;
-        }
-        let rng_state = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
-        cursor += 8;
-        let rng_completed =
-            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4]));
-        cursor += 4;
-        let rng_bytes = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
-        cursor += 8;
-        let pfn_count =
-            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
-        cursor += 4;
-        let Some(pfn_end) = cursor.checked_add(pfn_count.saturating_mul(4)) else {
-            return false;
-        };
-        if pfn_end + 4 > bytes.len() || pfn_count > super::virtio_balloon::MAX_BALLOONED_PFNS {
-            return false;
-        }
-        let mut pfns = Vec::with_capacity(pfn_count);
-        for index in 0..pfn_count {
-            let start = cursor + index * 4;
-            pfns.push(u32::from_le_bytes(
-                bytes[start..start + 4].try_into().unwrap_or([0; 4]),
-            ));
-        }
-        cursor = pfn_end;
-        let extra_count =
-            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
-        cursor += 4;
-        if extra_count != expected_extras {
-            return false;
-        }
-        let mut slices: [&[u8]; 18] = [&[]; 18];
-        for slot in slices.iter_mut().take(expected_extras) {
-            if cursor + 4 > bytes.len() {
-                return false;
-            }
-            let len =
-                u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
-            cursor += 4;
-            let Some(end) = cursor.checked_add(len) else {
-                return false;
-            };
-            if end > bytes.len() {
-                return false;
-            }
-            *slot = &bytes[cursor..end];
-            cursor = end;
-        }
-        if cursor != bytes.len() {
-            return false;
-        }
-        if !self.console.restore_state(slices[0])
-            || !self.net.restore_state(slices[1])
-            || !self.vsock.restore_state(slices[2])
-            || !self.hpet.restore_state(slices[3])
-            || !self.rtc.restore_state(slices[4])
-            || !self.pic.restore_state(slices[5])
-            || !self.pit.restore_state(slices[6])
-            || !self.uart.restore_state(slices[7])
-            || !self.vga.restore_state(slices[8])
-            || !self.keyboard.restore_state(slices[9])
-            || !self.fdc.restore_state(slices[10])
-            || !self.fw_cfg.restore_state(slices[11])
-            || !self.ioapic.restore_state(slices[12])
-            || !self.pci.restore_state(slices[13])
-        {
-            return false;
-        }
-        if legacy {
-            self.vbe = Vbe::new();
-            self.virtio_gpu = VirtioGpu::new();
-            self.virtio_keyboard = VirtioInput::new_keyboard();
-            self.virtio_tablet = VirtioInput::new_tablet();
-        } else if !self.vbe.restore_state(slices[14])
-            || !self.virtio_gpu.restore_state(slices[15])
-            || !self.virtio_keyboard.restore_state(slices[16])
-            || !self.virtio_tablet.restore_state(slices[17])
-        {
-            return false;
-        }
-        self.blk.set_read_only(read_only);
-        self.blk.restore_disk(disk);
-        self.rng.restore_state(rng_state, rng_completed, rng_bytes);
-        self.balloon.restore_ballooned(&pfns);
-        true
+    for extra in &extras {
+        capacity += 4 + extra.len();
     }
+    let mut out = Vec::with_capacity(capacity);
+    out.extend_from_slice(b"S9DEVS4\0");
+    for blob in &blobs {
+        out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        out.extend_from_slice(blob);
+    }
+    out.extend_from_slice(&(extras.len() as u32).to_le_bytes());
+    for extra in &extras {
+        out.extend_from_slice(&(extra.len() as u32).to_le_bytes());
+        out.extend_from_slice(extra);
+    }
+    out
+}
 
-    /// Loads the floppy image the controller serves.
+/// Restores a blob produced by [`Self::snapshot_state`].
+///
+/// Accepts `S9DEVS4` (three device blobs + 18 extra slices) and the legacy
+/// `S9DEVS3` format (inline disk/RNG/PFN fields + 14 slices): a legacy blob
+/// restores the legacy devices and resets the newer display/input models to
+/// their defaults.
+pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+    if bytes.len() < 8 {
+        return false;
+    }
+    match &bytes[..8] {
+        b"S9DEVS4\0" => self.restore_s9devs4(&bytes[8..]),
+        b"S9DEVS3\0" => self.restore_s9devs3(&bytes[8..]),
+        _ => false,
+    }
+}
+
+fn restore_s9devs4(&mut self, bytes: &[u8]) -> bool {
+    let mut cursor = 0usize;
+    let Some(blk_blob) = Self::read_snapshot_blob(bytes, &mut cursor) else {
+        return false;
+    };
+    let Some(rng_blob) = Self::read_snapshot_blob(bytes, &mut cursor) else {
+        return false;
+    };
+    let Some(balloon_blob) = Self::read_snapshot_blob(bytes, &mut cursor) else {
+        return false;
+    };
+    let Some(extra_count) = Self::read_snapshot_u32(bytes, &mut cursor) else {
+        return false;
+    };
+    if extra_count != 18 {
+        return false;
+    }
+    let mut slices: [&[u8]; 18] = [&[]; 18];
+    for slot in &mut slices {
+        let Some(slice) = Self::read_snapshot_blob(bytes, &mut cursor) else {
+            return false;
+        };
+        *slot = slice;
+    }
+    if cursor != bytes.len() {
+        return false;
+    }
+    if !self.console.restore_state(slices[0])
+        || !self.net.restore_state(slices[1])
+        || !self.vsock.restore_state(slices[2])
+        || !self.hpet.restore_state(slices[3])
+        || !self.rtc.restore_state(slices[4])
+        || !self.pic.restore_state(slices[5])
+        || !self.pit.restore_state(slices[6])
+        || !self.uart.restore_state(slices[7])
+        || !self.vga.restore_state(slices[8])
+        || !self.keyboard.restore_state(slices[9])
+        || !self.fdc.restore_state(slices[10])
+        || !self.fw_cfg.restore_state(slices[11])
+        || !self.ioapic.restore_state(slices[12])
+        || !self.pci.restore_state(slices[13])
+        || !self.vbe.restore_state(slices[14])
+        || !self.virtio_gpu.restore_state(slices[15])
+        || !self.virtio_keyboard.restore_state(slices[16])
+        || !self.virtio_tablet.restore_state(slices[17])
+    {
+        return false;
+    }
+    self.blk.restore_state(blk_blob)
+        && self.rng.restore_state(rng_blob)
+        && self.balloon.restore_state(balloon_blob)
+}
+
+fn restore_s9devs3(&mut self, bytes: &[u8]) -> bool {
+    if bytes.len() < 1 + 4 {
+        return false;
+    }
+    let read_only = bytes[0] != 0;
+    let disk_len = u32::from_le_bytes(bytes[1..5].try_into().unwrap_or([0; 4])) as usize;
+    let mut cursor = 5usize;
+    let Some(disk_end) = cursor.checked_add(disk_len) else {
+        return false;
+    };
+    if disk_end > bytes.len() || disk_len != self.blk.disk().len() {
+        return false;
+    }
+    let disk = &bytes[cursor..disk_end];
+    cursor = disk_end;
+    if bytes.len() < cursor + 8 + 4 + 8 + 4 {
+        return false;
+    }
+    let rng_state = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+    cursor += 8;
+    let rng_completed =
+        u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4]));
+    cursor += 4;
+    let rng_bytes = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+    cursor += 8;
+    let pfn_count =
+        u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
+    cursor += 4;
+    let Some(pfn_end) = cursor.checked_add(pfn_count.saturating_mul(4)) else {
+        return false;
+    };
+    if pfn_end + 4 > bytes.len() || pfn_count > super::virtio_balloon::MAX_BALLOONED_PFNS {
+        return false;
+    }
+    let mut pfns = Vec::with_capacity(pfn_count);
+    for index in 0..pfn_count {
+        let start = cursor + index * 4;
+        pfns.push(u32::from_le_bytes(
+            bytes[start..start + 4].try_into().unwrap_or([0; 4]),
+        ));
+    }
+    cursor = pfn_end;
+    let extra_count =
+        u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
+    cursor += 4;
+    if extra_count != 14 {
+        return false;
+    }
+    let mut slices: [&[u8]; 14] = [&[]; 14];
+    for slot in &mut slices {
+        let Some(slice) = Self::read_snapshot_blob(bytes, &mut cursor) else {
+            return false;
+        };
+        *slot = slice;
+    }
+    if cursor != bytes.len() {
+        return false;
+    }
+    if !self.console.restore_state(slices[0])
+        || !self.net.restore_state(slices[1])
+        || !self.vsock.restore_state(slices[2])
+        || !self.hpet.restore_state(slices[3])
+        || !self.rtc.restore_state(slices[4])
+        || !self.pic.restore_state(slices[5])
+        || !self.pit.restore_state(slices[6])
+        || !self.uart.restore_state(slices[7])
+        || !self.vga.restore_state(slices[8])
+        || !self.keyboard.restore_state(slices[9])
+        || !self.fdc.restore_state(slices[10])
+        || !self.fw_cfg.restore_state(slices[11])
+        || !self.ioapic.restore_state(slices[12])
+        || !self.pci.restore_state(slices[13])
+    {
+        return false;
+    }
+    self.vbe = Vbe::new();
+    self.virtio_gpu = VirtioGpu::new();
+    self.virtio_keyboard = VirtioInput::new_keyboard();
+    self.virtio_tablet = VirtioInput::new_tablet();
+    self.blk.set_read_only(read_only);
+    self.blk.restore_disk(disk);
+    self.rng.restore_generator(rng_state, rng_completed, rng_bytes);
+    self.balloon.restore_ballooned(&pfns);
+    true
+}
+
+fn read_snapshot_u32(bytes: &[u8], cursor: &mut usize) -> Option<u32> {
+    let end = cursor.checked_add(4)?;
+    let value = u32::from_le_bytes(bytes.get(*cursor..end)?.try_into().ok()?);
+    *cursor = end;
+    Some(value)
+}
+
+fn read_snapshot_blob<'a>(bytes: &'a [u8], cursor: &mut usize) -> Option<&'a [u8]> {
+    let len = Self::read_snapshot_u32(bytes, cursor)? as usize;
+    let end = cursor.checked_add(len)?;
+    let slice = bytes.get(*cursor..end)?;
+    *cursor = end;
+    Some(slice)
+}
+
+/// Loads the floppy image the controller serves.
     pub fn load_floppy(&mut self, image: &[u8]) {
         self.fdc.load_image(image);
     }

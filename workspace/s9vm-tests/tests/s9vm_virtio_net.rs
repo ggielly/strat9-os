@@ -575,3 +575,109 @@ fn receive_completion_raises_used_not_config() {
     );
     assert_eq!(device.interrupt_status() & virtio_net::interrupt::CONFIG, 0);
 }
+
+#[test]
+fn net_snapshot_restores_transport_queues_and_cursors() {
+    let mut memory = Memory::new();
+    let mut device = VirtioNet::new();
+    setup(&mut memory, &mut device, virtio_net::QUEUE_RX);
+    setup(&mut memory, &mut device, virtio_net::QUEUE_TX);
+    let low = device.read(reg::DEVICE_FEATURES);
+    device.write(reg::DEVICE_FEATURES_SEL, 1, &mut memory);
+    let high = device.read(reg::DEVICE_FEATURES);
+    device.write(reg::DRIVER_FEATURES_SEL, 0, &mut memory);
+    device.write(reg::DRIVER_FEATURES, low, &mut memory);
+    device.write(reg::DRIVER_FEATURES_SEL, 1, &mut memory);
+    device.write(reg::DRIVER_FEATURES, high, &mut memory);
+    device.write(
+        reg::STATUS,
+        status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK | status::DRIVER_OK,
+        &mut memory,
+    );
+    device.set_link_up(false);
+    device.push_frame(b"pending");
+
+    let mut packet = alloc::vec![0u8; NET_HDR_SIZE];
+    packet.extend_from_slice(b"one");
+    memory.write_bytes(BUFFERS, &packet);
+    write_descriptor(
+        &mut memory,
+        0,
+        Descriptor {
+            addr: BUFFERS,
+            len: packet.len() as u32,
+            flags: 0,
+            next: 0,
+        },
+    );
+    memory.write_u16(AVAIL + 4, 0);
+    publish(&mut memory, 1);
+    device.write(reg::QUEUE_NOTIFY, virtio_net::QUEUE_TX, &mut memory);
+    assert_eq!(device.output(), b"one");
+    assert_eq!(device.frames_sent(), 1);
+    assert_eq!(used_count(&memory), 1);
+
+    let snapshot = device.snapshot_state();
+    let mut restored = VirtioNet::new();
+    assert!(restored.restore_state(&snapshot));
+    assert_eq!(restored.snapshot_state(), snapshot);
+    assert_eq!(restored.status(), device.status());
+    assert_eq!(restored.driver_features(), device.driver_features());
+    assert_eq!(restored.negotiated_features(), device.negotiated_features());
+    assert_eq!(restored.interrupt_status(), device.interrupt_status());
+    assert!(!restored.link_up());
+    assert!(restored.rx_ready());
+    assert!(restored.tx_ready());
+    assert_eq!(restored.pending_frames(), 1);
+    assert_eq!(restored.output(), b"one");
+    assert_eq!(restored.frames_sent(), 1);
+
+    // A second notify must not replay the already-consumed frame.
+    restored.write(reg::QUEUE_NOTIFY, virtio_net::QUEUE_TX, &mut memory);
+    assert_eq!(restored.output(), b"one");
+    assert_eq!(restored.frames_sent(), 1);
+    assert_eq!(used_count(&memory), 1);
+
+    // The restored cursor consumes the next published frame once.
+    let mut packet = alloc::vec![0u8; NET_HDR_SIZE];
+    packet.extend_from_slice(b"two");
+    memory.write_bytes(BUFFERS, &packet);
+    write_descriptor(
+        &mut memory,
+        0,
+        Descriptor {
+            addr: BUFFERS,
+            len: packet.len() as u32,
+            flags: 0,
+            next: 0,
+        },
+    );
+    memory.write_u16(AVAIL + 6, 0);
+    publish(&mut memory, 2);
+    restored.write(reg::QUEUE_NOTIFY, virtio_net::QUEUE_TX, &mut memory);
+    assert_eq!(restored.output(), b"onetwo");
+    assert_eq!(restored.frames_sent(), 2);
+    assert_eq!(used_count(&memory), 2);
+}
+
+#[test]
+fn net_snapshot_rejects_forged_blobs_without_mutating() {
+    let mut memory = Memory::new();
+    let mut device = ready_device(&mut memory);
+    device.push_frame(b"keep");
+    let snapshot = device.snapshot_state();
+    let before = device.snapshot_state();
+    assert!(!device.restore_state(&[]));
+    assert!(!device.restore_state(&snapshot[..snapshot.len() - 1]));
+    let mut bad_magic = snapshot.clone();
+    bad_magic[0] = b'X';
+    assert!(!device.restore_state(&bad_magic));
+    let mut bad_num = snapshot.clone();
+    bad_num[50..52].copy_from_slice(&3u16.to_le_bytes());
+    assert!(!device.restore_state(&bad_num));
+    let mut bad_cursors = snapshot.clone();
+    bad_cursors[77..79].copy_from_slice(&0u16.to_le_bytes());
+    bad_cursors[79..81].copy_from_slice(&1u16.to_le_bytes());
+    assert!(!device.restore_state(&bad_cursors));
+    assert_eq!(device.snapshot_state(), before);
+}

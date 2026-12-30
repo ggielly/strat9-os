@@ -1236,8 +1236,15 @@ fn gpu_snapshot_roundtrips_resources_pending_work_and_queues() {
     assert!(!restored.restore_state(&snapshot[..snapshot.len() - 1]));
     assert!(!restored.restore_state(&[]));
     let mut forged_count = snapshot.clone();
-    forged_count[123..127].copy_from_slice(&17u32.to_le_bytes());
+    forged_count[137..141].copy_from_slice(&17u32.to_le_bytes());
     assert!(!restored.restore_state(&forged_count));
+    let mut bad_num = snapshot.clone();
+    bad_num[54..56].copy_from_slice(&3u16.to_le_bytes());
+    assert!(!restored.restore_state(&bad_num));
+    let mut bad_cursors = snapshot.clone();
+    bad_cursors[81..83].copy_from_slice(&0u16.to_le_bytes());
+    bad_cursors[83..85].copy_from_slice(&1u16.to_le_bytes());
+    assert!(!restored.restore_state(&bad_cursors));
 }
 
 #[test]
@@ -1283,3 +1290,69 @@ fn input_snapshot_roundtrips_keyboard_and_tablet_events() {
 // Keep unused import warning away for cfg/rect helper if trim changes.
 #[allow(dead_code)]
 fn _unused_marker() {}
+
+#[test]
+fn gpu_snapshot_restores_queue_cursors_and_continues_control() {
+    let mut harness = GpuHarness::new();
+    let command = gpu_command(cmd::GET_DISPLAY_INFO, 0, 0, &[]);
+    let (_, _, bytes) = harness.submit(&command, 4096);
+    assert_eq!(response_type(&bytes), resp::OK_DISPLAY_INFO);
+
+    let snapshot = harness.device.snapshot_state();
+    let mut restored = VirtioGpu::new();
+    assert!(restored.restore_state(&snapshot));
+    assert_eq!(restored.snapshot_state(), snapshot);
+    assert_eq!(restored.status(), harness.device.status());
+    assert_eq!(restored.interrupt_status(), harness.device.interrupt_status());
+    assert!(restored.control_ready());
+    assert!(restored.cursor_ready());
+
+    let mut continuation = GpuHarness {
+        memory: harness.memory,
+        device: restored,
+        avail: harness.avail,
+        used: harness.used,
+    };
+    let (_, _, bytes) = continuation.submit(&command, 4096);
+    assert_eq!(response_type(&bytes), resp::OK_DISPLAY_INFO);
+}
+
+#[test]
+fn input_snapshot_restores_queue_cursors_and_continues_events() {
+    let mut harness = InputHarness::new(VirtioInput::new_tablet());
+    harness
+        .device
+        .push_event(virtio_input::EV_ABS, virtio_input::ABS_X, 11);
+    harness
+        .device
+        .push_event(virtio_input::EV_ABS, virtio_input::ABS_X, 22);
+    assert!(harness.publish_event(BUFFERS, 8).is_some());
+    assert_eq!(harness.device.pending_events(), 1);
+    let first: [u8; 8] = harness.memory.read_bytes(BUFFERS, 8).try_into().unwrap();
+    assert_eq!(virtio_input::VirtioInputEvent::decode(first).value, 11);
+
+    let snapshot = harness.device.snapshot_state();
+    let mut restored = VirtioInput::new_tablet();
+    assert!(restored.restore_state(&snapshot));
+    assert_eq!(restored.snapshot_state(), snapshot);
+    assert_eq!(restored.status(), harness.device.status());
+    assert!(restored.event_queue_ready());
+    assert!(restored.status_queue_ready());
+    assert_eq!(restored.pending_events(), 1);
+
+    let mut continuation = InputHarness {
+        memory: harness.memory,
+        device: restored,
+        used: harness.used,
+        status_used: harness.status_used,
+    };
+    assert!(continuation.publish_event(BUFFERS + 8, 8).is_some());
+    assert_eq!(continuation.device.pending_events(), 0);
+    let second: [u8; 8] = continuation
+        .memory
+        .read_bytes(BUFFERS + 8, 8)
+        .try_into()
+        .unwrap();
+    assert_eq!(virtio_input::VirtioInputEvent::decode(second).value, 22);
+    assert_eq!(continuation.memory.read_u16(USED + 2), Some(2));
+}

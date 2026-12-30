@@ -30,11 +30,13 @@
 //! The model keeps the set of ballooned PFNs so repeated inflate/deflate
 //! requests are idempotent and can be inspected by the kernel/tests through
 //! [`VirtioBalloon::is_ballooned`] and [`VirtioBalloon::ballooned_pages`].
-use alloc::collections::BTreeSet;
+use alloc::{collections::BTreeSet, vec::Vec};
 
 use super::virtio::{
-    apply_status, DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState, SplitQueue,
-    MAX_HEADS_PER_NOTIFY,
+    apply_status, decode_queue_snapshot, decode_snapshot_header, decode_transport,
+    encode_queue_snapshot, encode_snapshot_header, encode_transport, snap_u32, DeviceFeatures,
+    QueueBudget, QueueMemory, QueueNotify, QueueState, SnapshotReader, SplitQueue, TransportState,
+    MAX_HEADS_PER_NOTIFY, SNAPSHOT_KIND_BALLOON,
 };
 
 /// Transport signature.
@@ -47,6 +49,8 @@ pub const DEVICE_ID: u32 = 5;
 pub const VENDOR_ID: u32 = 0x5354;
 /// Maximum queue size supported by the transport.
 pub const QUEUE_NUM_MAX: u16 = 256;
+/// Feature offer advertised by this device.
+const FEATURE_OFFER: u64 = (feature_hi::VERSION_1 as u64) << 32;
 /// Inflate queue index.
 pub const QUEUE_INFLATE: u32 = 0;
 /// Deflate queue index.
@@ -177,6 +181,47 @@ impl VirtioBalloon {
     /// True if `pfn` is currently held by the balloon.
     pub fn is_ballooned(&self, pfn: u32) -> bool {
         self.ballooned.contains(&pfn)
+    }
+
+    /// Serialises transport/queue state, ballooned PFNs and the counter.
+    ///
+    /// Layout (little-endian): `S9DV` header, transport/feature block, inflate
+    /// and deflate `QueueState`s with split-queue cursors, completed counter,
+    /// PFN count and sorted PFNs.
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_snapshot_header(&mut out, SNAPSHOT_KIND_BALLOON);
+        encode_transport(
+            &mut out,
+            &TransportState {
+                status: self.status,
+                features: self.features,
+                feature_select: self.feature_select,
+                queue_select: self.queue_select,
+                interrupt_status: self.interrupt_status,
+                config_generation: self.config_generation,
+            },
+        );
+        encode_queue_snapshot(&mut out, &self.inflate, self.inflate_view.as_ref());
+        encode_queue_snapshot(&mut out, &self.deflate, self.deflate_view.as_ref());
+        snap_u32(&mut out, self.completed);
+        snap_u32(&mut out, self.ballooned.len() as u32);
+        for pfn in &self.ballooned {
+            out.extend_from_slice(&pfn.to_le_bytes());
+        }
+        out
+    }
+
+    /// Restores the state produced by [`Self::snapshot_state`].
+    ///
+    /// Rejects malformed, truncated or non-canonical blobs without mutating
+    /// `self`.
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        let Some(restored) = decode_balloon_snapshot(bytes) else {
+            return false;
+        };
+        *self = restored;
+        true
     }
 
     /// Number of completed inflate/deflate requests (diagnostics).
@@ -417,6 +462,48 @@ impl VirtioBalloon {
         }
         total
     }
+}
+
+fn decode_balloon_snapshot(bytes: &[u8]) -> Option<VirtioBalloon> {
+    let mut reader = SnapshotReader::new(bytes);
+    if !decode_snapshot_header(&mut reader, SNAPSHOT_KIND_BALLOON) {
+        return None;
+    }
+    let transport = decode_transport(&mut reader, FEATURE_OFFER)?;
+    let (inflate, inflate_view) = decode_queue_snapshot(&mut reader)?;
+    let (deflate, deflate_view) = decode_queue_snapshot(&mut reader)?;
+    let completed = reader.u32()?;
+    let count = reader.u32()? as usize;
+    if count > MAX_BALLOONED_PFNS {
+        return None;
+    }
+    let mut ballooned = BTreeSet::new();
+    let mut previous = None;
+    for _ in 0..count {
+        let pfn = reader.u32()?;
+        if previous.is_some_and(|value| pfn <= value) {
+            return None;
+        }
+        previous = Some(pfn);
+        ballooned.insert(pfn);
+    }
+    if !reader.done() || ballooned.len() != count {
+        return None;
+    }
+    Some(VirtioBalloon {
+        status: transport.status,
+        features: transport.features,
+        feature_select: transport.feature_select,
+        queue_select: transport.queue_select,
+        interrupt_status: transport.interrupt_status,
+        config_generation: transport.config_generation,
+        inflate,
+        deflate,
+        inflate_view,
+        deflate_view,
+        ballooned,
+        completed,
+    })
 }
 
 impl Default for VirtioBalloon {
