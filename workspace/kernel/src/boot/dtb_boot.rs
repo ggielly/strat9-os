@@ -136,15 +136,9 @@ pub unsafe extern "C" fn kmain(args_ptr: u64) -> ! {
     // Step 2: Enable CPU features (SSE/OSXSAVE) : no asm magic, auditable.
     enable_cpu_features();
 
-    // Step 3: Serial port with crate
+    // Step 3: Serial port banner (raw COM1 I/O, no kernel services yet).
     #[cfg(target_arch = "x86_64")]
-    {
-        let mut early_port = uart_16550::SerialPort::new(0x3F8);
-        let _ = core::fmt::Write::write_str(
-            &mut early_port,
-            "[kmain] *** Strat9-OS kernel entry ***\r\n",
-        );
-    }
+    early_print(b"[kmain] *** Strat9-OS kernel entry ***\r\n");
 
     // Step 3: Obtain KernelArgs : either from the bootloader pointer or
     //         build a minimal set for PVH.

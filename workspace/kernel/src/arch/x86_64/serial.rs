@@ -25,10 +25,54 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
 use spin::Mutex;
-use uart_16550::SerialPort;
-
+use uart_16550::backend::PioBackend;
+use uart_16550::{ByteSendError, Uart16550};
+/// COM1 base port.
+const COM1: u16 = 0x3F8;
+const fn com1_uart() -> Uart16550<PioBackend> {
+    // SAFETY: COM1 is the standard x86 UART port and is exclusively owned by
+    // this kernel for the whole lifetime of the system.
+    match unsafe { Uart16550::new_port(COM1) } {
+        Ok(uart) => uart,
+        Err(_) => panic!("invalid COM1 base port"),
+    }
+}
 /// Global serial port instance
-static SERIAL1: Mutex<SerialPort> = Mutex::new(unsafe { SerialPort::new(0x3F8) });
+static SERIAL1: Mutex<Uart16550<PioBackend>> = Mutex::new(com1_uart());
+
+/// fmt::Write adapter that applies the same terminal translation as the
+/// queued writer (CRLF newlines and backspace-space-backspace).
+struct PortWriter<'a>(&'a mut Uart16550<PioBackend>);
+impl PortWriter<'_> {
+    fn put(&mut self, byte: u8) -> fmt::Result {
+        loop {
+            match self.0.try_send_byte(byte) {
+                Ok(()) => return Ok(()),
+                Err(ByteSendError::NoCapacity) => core::hint::spin_loop(),
+                Err(_) => return Err(fmt::Error),
+            }
+        }
+    }
+}
+impl fmt::Write for PortWriter<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for byte in text.bytes() {
+            match byte {
+                b'\n' => {
+                    self.put(b'\r')?;
+                    self.put(b'\n')?;
+                }
+                8 | 127 => {
+                    self.put(8)?;
+                    self.put(b' ')?;
+                    self.put(8)?;
+                }
+                byte => self.put(byte)?,
+            }
+        }
+        Ok(())
+    }
+}
 
 // Normal runtime output is bounded and asynchronous. Boot/panic keep their
 // synchronous path; a slow or disconnected UART must not stall the console.
@@ -80,7 +124,7 @@ impl QueuedWriter {
 impl fmt::Write for QueuedWriter {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         for byte in text.bytes() {
-            // Match uart_16550::SerialPort::send's terminal translation.
+            // Match PortWriter's terminal translation.
             match byte {
                 b'\n' => {
                     self.byte(b'\r')?;
@@ -123,7 +167,7 @@ pub extern "C" fn serial_task_main() -> ! {
                             None => break,
                         }
                     }
-                    if port.try_send_raw(chunk.bytes[offset]).is_err() {
+                    if port.try_send_byte(chunk.bytes[offset]).is_err() {
                         break;
                     }
                     offset += 1;
@@ -381,7 +425,7 @@ impl<W: fmt::Write> fmt::Write for BootPrefixWriter<'_, W> {
 pub fn init() {
     // Configure COM1 as 8N1 @ 115200 in polled mode (no FIFO, no IRQs).
     //
-    // We avoid `uart_16550::SerialPort::init()` here: its default setup enables
+    // We avoid `Uart16550::init()` here: its default setup enables
     // the FIFO and the RX interrupt (IER=1 + MCR OUT2), which on QEMU leaves
     // `LineStsFlags::OUTPUT_EMPTY` (THRE) never asserted, so every `send`
     // spins forever in `retry_until_ok!`. Polled 8N1 matches the bootloader's
@@ -497,7 +541,8 @@ pub fn _print(args: fmt::Arguments) {
     // Check if we are in emergency panic mode.
     if PANIC_IN_PROGRESS.load(Ordering::Relaxed) {
         // SAFETY: In emergency mode, we bypass the mutex to ensure output.
-        let mut port = unsafe { SerialPort::new(0x3F8) };
+        let mut uart = com1_uart();
+        let mut port = PortWriter(&mut uart);
         let mut tee = crate::log_ring::TeeWriter::new(&mut port);
         let _ = tee.write_fmt(args);
         // Panic path: never spin on the ring lock.
@@ -546,7 +591,8 @@ pub fn _print(args: fmt::Arguments) {
         core::hint::spin_loop();
     }
     if let Some(mut port) = port {
-        let mut tee = crate::log_ring::TeeWriter::new(&mut *port);
+        let mut writer_port = PortWriter(&mut port);
+        let mut tee = crate::log_ring::TeeWriter::new(&mut writer_port);
         {
             let mut prefix_writer = BootPrefixWriter::new(&mut tee);
             let mut writer = AnsiStylingWriter::new(&mut prefix_writer);
@@ -579,7 +625,8 @@ pub fn _print_force(args: fmt::Arguments) {
     // Check if we are in emergency panic mode.
     if PANIC_IN_PROGRESS.load(Ordering::Relaxed) {
         // SAFETY: In emergency mode, we bypass the lock to ensure output.
-        let mut port = unsafe { SerialPort::new(0x3F8) };
+        let mut uart = com1_uart();
+        let mut port = PortWriter(&mut uart);
         let _ = port.write_fmt(args);
         return;
     }
@@ -587,7 +634,8 @@ pub fn _print_force(args: fmt::Arguments) {
     // Acquire the raw force-lock (saves + clears IF, then spins until free).
     let saved_flags = force_lock_acquire();
     // SAFETY: We hold `FORCE_LOCK` with IRQs disabled, giving exclusive UART access.
-    let mut port = unsafe { SerialPort::new(0x3F8) };
+    let mut uart = com1_uart();
+    let mut port = PortWriter(&mut uart);
     let mut tee = crate::log_ring::TeeWriter::new(&mut port);
     {
         let mut prefix_writer = BootPrefixWriter::new(&mut tee);
