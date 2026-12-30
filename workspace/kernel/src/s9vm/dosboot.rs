@@ -951,11 +951,25 @@ fn map_low_windows(caps: &HwCaps, world_id: u64, firmware: FirmwareKind) -> Resu
         FirmwareKind::Stub => ROM_WINDOW_BASE,
         FirmwareKind::SeaBios => SEABIOS_ROM_WINDOW_BASE,
     };
+    // Leave the VGA aperture `A0000-AFFFF` unmapped in the second-level
+    // tables: accesses become EPT violations serviced by
+    // `emulate::handle_exit` against `Devices::vga`. Text at `B8000` stays
+    // RAM. The phase 0 / boot-daemon path must use the same hole.
     vm::map_memory(
         world_id,
         caps,
         LOW_MEMORY_BASE,
-        rom_window_base - LOW_MEMORY_BASE,
+        emulate::VGA_APERTURE_BASE - LOW_MEMORY_BASE,
+        DOS_GUEST_PERMS,
+        0,
+    )
+    .map_err(|_| DosError::VmFail(2))?;
+    let vga_end = emulate::VGA_APERTURE_BASE + emulate::VGA_APERTURE_LEN;
+    vm::map_memory(
+        world_id,
+        caps,
+        vga_end,
+        rom_window_base - vga_end,
         DOS_GUEST_PERMS,
         0,
     )

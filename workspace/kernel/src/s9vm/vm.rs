@@ -69,6 +69,7 @@ use crate::{
         timing::{ExitLatencyHistogram, WorldTiming, EXIT_LATENCY_BUCKETS},
         vbe::{LfbConfig, PixelFormat, LFB_BASE, MAX_LFB_BYTES},
         vcpu::{ExitInfo, SecondLevelMemory, VcpuError},
+        vga::Vga,
         virtio_blk::VirtioBlk,
         virtio_input as vi,
     },
@@ -116,8 +117,6 @@ const VGA_TEXT_GPA: u64 = 0xB8000;
 /// VGA text grid geometry synchronized in phase 1 (80×25 cells).
 const VGA_TEXT_COLS: u32 = 80;
 const VGA_TEXT_ROWS: u32 = 25;
-/// VGA mode 13h linear 8 bpp framebuffer base (guest physical).
-const VGA_MODE13H_GPA: u64 = 0xA0000;
 /// VGA mode 13h geometry (320×200, 8 bpp, linear).
 const VGA_MODE13H_WIDTH: u16 = 320;
 const VGA_MODE13H_HEIGHT: u16 = 200;
@@ -3237,20 +3236,156 @@ enum DisplaySyncSource {
     Off,
 }
 
-/// Builds the `LfbConfig` of the standard VGA mode 13h (320x200x8 linear at
-/// `0xA0000`) so it can share the VBE framebuffer read/hash paths.
-fn mode_13h_config() -> LfbConfig {
-    LfbConfig {
-        base: VGA_MODE13H_GPA as u32,
-        width: VGA_MODE13H_WIDTH,
-        height: VGA_MODE13H_HEIGHT,
-        bpp: 8,
-        stride: u32::from(VGA_MODE13H_WIDTH),
-        len: u32::from(VGA_MODE13H_WIDTH) * u32::from(VGA_MODE13H_HEIGHT),
-        virt_width: VGA_MODE13H_WIDTH,
-        virt_height: VGA_MODE13H_HEIGHT,
-        format: PixelFormat::Indexed8,
+/// VGA pixel state copied from the device model before hashing.
+///
+/// The copy is taken while the runtime lock is held, then released so the
+/// 64x64 tile hashing and palette conversion run without that lock.
+enum VgaRenderSnapshot {
+    Off,
+    Mode13h {
+        pixels: Vec<u8>,
+        palette: [u8; 768],
+    },
+    Planar {
+        width: u16,
+        height: u16,
+        bytes_per_row: usize,
+        planes: Vec<u8>,
+        palette: [u8; 768],
+        attribute_palette: [u8; 16],
+        color_plane_enable: u8,
+    },
+}
+
+/// Copies the active VGA pixel window into a render snapshot.
+fn snapshot_vga_pixels(
+    devices: &super::emulate::Devices,
+    palette: [u8; 768],
+) -> VgaRenderSnapshot {
+    if let Some((width, height)) = devices.vga.planar_geometry() {
+        let bytes_per_row = (usize::from(width) + 7) / 8;
+        let plane_bytes = bytes_per_row * usize::from(height);
+        let mut planes = Vec::with_capacity(plane_bytes * 4);
+        for plane in 0..4usize {
+            for offset in 0..plane_bytes {
+                planes.push(devices.vga.plane_byte(plane, offset as u32));
+            }
+        }
+        let mut attribute_palette = [0u8; 16];
+        for (index, entry) in attribute_palette.iter_mut().enumerate() {
+            *entry = devices.vga.attribute_color(index as u8);
+        }
+        VgaRenderSnapshot::Planar {
+            width,
+            height,
+            bytes_per_row,
+            planes,
+            palette,
+            attribute_palette,
+            color_plane_enable: devices.vga.color_plane_enable(),
+        }
+    } else if devices.vga.mode_13h() {
+        let count = usize::from(VGA_MODE13H_WIDTH) * usize::from(VGA_MODE13H_HEIGHT);
+        let mut pixels = Vec::with_capacity(count);
+        for index in 0..count {
+            pixels.push(devices.vga.linear_byte(index as u32));
+        }
+        VgaRenderSnapshot::Mode13h { pixels, palette }
+    } else {
+        VgaRenderSnapshot::Off
     }
+}
+
+/// Hashes XRGB8888 rows returned by `fill_row` into 64x64 tile hashes.
+fn hash_xrgb_rows<F>(width: u32, height: u32, mut fill_row: F) -> Option<Vec<u64>>
+where
+    F: FnMut(u32, &mut [u8]) -> Option<()>,
+{
+    if width == 0
+        || height == 0
+        || width > display::MAX_PIXEL_WIDTH
+        || height > display::MAX_PIXEL_HEIGHT
+    {
+        return None;
+    }
+    let tiles_x = (width + display::PIXEL_TILE - 1) / display::PIXEL_TILE;
+    let tiles_y = (height + display::PIXEL_TILE - 1) / display::PIXEL_TILE;
+    let count = (tiles_x as usize).checked_mul(tiles_y as usize)?;
+    if count == 0 || count > display::MAX_PIXEL_TILES {
+        return None;
+    }
+    let mut hashes = alloc::vec![display::HASH_OFFSET; count];
+    let row_len = (width as usize).checked_mul(4)?;
+    let mut row = alloc::vec![0u8; row_len];
+    for y in 0..height {
+        fill_row(y, &mut row)?;
+        let ty = y / display::PIXEL_TILE;
+        for tx in 0..tiles_x {
+            let px = tx * display::PIXEL_TILE;
+            let pixels_here = core::cmp::min(display::PIXEL_TILE, width - px) as usize;
+            let start = (px as usize) * 4;
+            let end = start + pixels_here * 4;
+            let index = (ty * tiles_x + tx) as usize;
+            hashes[index] = display::hash_bytes(hashes[index], &row[start..end]);
+        }
+    }
+    Some(hashes)
+}
+
+/// Hashes the VGA mode 13h 320x200 indexed framebuffer snapshot.
+fn hash_vga_mode13h(pixels: &[u8], palette: &[u8; 768]) -> Option<Vec<u64>> {
+    let width = u32::from(VGA_MODE13H_WIDTH);
+    let height = u32::from(VGA_MODE13H_HEIGHT);
+    if pixels.len() < (width as usize).checked_mul(height as usize)? {
+        return None;
+    }
+    hash_xrgb_rows(width, height, |y, row| {
+        let base = (y as usize) * (width as usize);
+        for x in 0..width as usize {
+            let bytes = display::decode_indexed_pixel(pixels[base + x], palette).to_le_bytes();
+            row[x * 4..x * 4 + 4].copy_from_slice(&bytes);
+        }
+        Some(())
+    })
+}
+
+/// Hashes a 16-color planar VGA snapshot using the attribute and DAC palettes.
+fn hash_vga_planar(
+    width: u16,
+    height: u16,
+    bytes_per_row: usize,
+    planes: &[u8],
+    palette: &[u8; 768],
+    attribute_palette: &[u8; 16],
+    color_plane_enable: u8,
+) -> Option<Vec<u64>> {
+    let plane_bytes = bytes_per_row.checked_mul(usize::from(height))?;
+    if planes.len() < plane_bytes.checked_mul(4)? {
+        return None;
+    }
+    let width_u32 = u32::from(width);
+    hash_xrgb_rows(width_u32, u32::from(height), |y, row| {
+        let row_base = (y as usize) * bytes_per_row;
+        for x in 0..width_u32 {
+            let byte_index = row_base + (x >> 3) as usize;
+            let plane_bytes_at = [
+                planes[byte_index],
+                planes[plane_bytes + byte_index],
+                planes[2 * plane_bytes + byte_index],
+                planes[3 * plane_bytes + byte_index],
+            ];
+            let pixel = display::planar_pixel_xrgb(
+                plane_bytes_at,
+                display::planar_bit(x),
+                color_plane_enable,
+                attribute_palette,
+                palette,
+            );
+            let offset = (x as usize) * 4;
+            row[offset..offset + 4].copy_from_slice(&pixel.to_le_bytes());
+        }
+        Some(())
+    })
 }
 
 /// Hashes the visible framebuffer into 64x64 tile hashes.
@@ -3332,21 +3467,19 @@ fn read_text_source(world: &World) -> DisplaySyncSource {
 
 /// Synchronizes the display model of a world from its guest memory.
 ///
-/// When the machine VBE model reports a supported LFB mode (`vbe::config`),
-/// the visible framebuffer at the fixed `LFB_BASE` window is hashed in 64x64
-/// tiles and the model switches to pixel mode. A VBE 8 bpp indexed mode is
-/// decoded to XRGB8888 through the VGA DAC palette. When VBE is disabled,
-/// a programmed VGA mode 13h (`vga.mode_13h`) reads the 320x200 linear
-/// framebuffer at `0xA0000` with the same palette; otherwise (or when
-/// `0xA0000` is unmapped) the 80x25 VGA text grid at GPA `0xB8000` and the
-/// cursor word at BDA `0x450` are read. A VBE config whose LFB is unmapped
-/// puts the model OFF.
+/// Preference order: VBE (`vbe::config`), then a planar 16-color VGA mode
+/// (`vga.planar_geometry`), then VGA mode 13h (`vga.mode_13h`), then the
+/// 80x25 VGA text grid at GPA `0xB8000`. VBE hashes the fixed `LFB_BASE`
+/// window in 64x64 tiles; VGA modes read the device model (not `0xA0000`,
+/// now an unmapped aperture trap) and convert indexed/planar pixels through
+/// the attribute and DAC palettes. A VBE config whose LFB is unmapped puts
+/// the model OFF.
 ///
-/// Scope: v1 targets x86 16/32-bit BIOS guests (text, VBE and mode 13h);
-/// planar 16-color modes and Windows/UEFI/OVMF are out of scope. The boot
-/// path (phase 0) maps `LFB_BASE` before `START`. Lock order is WORLDS ->
-/// runtime; guest rows are read under WORLDS only (no runtime lock held
-/// while hashing) and never allocate a full framebuffer copy.
+/// Scope: v1 targets x86 16/32-bit BIOS guests (text, VBE, mode 13h and
+/// recognised planar 16-color modes 640x480/320x200/640x200);
+/// Windows/UEFI/OVMF are out of scope. Lock order is WORLDS -> runtime; the
+/// runtime lock is held only to copy the VGA snapshot/palette and released
+/// before hashing. No full XRGB framebuffer is kept in the kernel.
 pub fn sync_display_text(world_id: u64) -> Result<(), VmError> {
     let (runtime, source) = {
         let worlds = WORLDS.lock();
@@ -3355,13 +3488,17 @@ pub fn sync_display_text(world_id: u64) -> Result<(), VmError> {
             return Err(VmError::Unknown);
         }
         let runtime = Arc::clone(&world.runtime);
-        let (vbe_cfg, palette, mode13h) = {
+        let (vbe_cfg, palette, vga_snapshot) = {
             let rt = runtime.lock();
             let devices = rt.machine.devices();
             let cfg = devices.vbe.config();
             let palette = devices.vga.palette_rgb();
-            let mode13h = cfg.is_none() && devices.vga.mode_13h();
-            (cfg, palette, mode13h)
+            let vga_snapshot = if cfg.is_none() {
+                snapshot_vga_pixels(devices, palette)
+            } else {
+                VgaRenderSnapshot::Off
+            };
+            (cfg, palette, vga_snapshot)
         };
         let source = if let Some(cfg) = vbe_cfg {
             match hash_lfb(world, &cfg, &palette) {
@@ -3373,19 +3510,46 @@ pub fn sync_display_text(world_id: u64) -> Result<(), VmError> {
                 },
                 None => DisplaySyncSource::Off,
             }
-        } else if mode13h {
-            let cfg = mode_13h_config();
-            match hash_lfb(world, &cfg, &palette) {
-                Some(tiles) => DisplaySyncSource::Pixels {
-                    width: cfg.width as u32,
-                    height: cfg.height as u32,
-                    stride: (cfg.width as u32).saturating_mul(4),
-                    tiles,
-                },
-                None => read_text_source(world),
-            }
         } else {
-            read_text_source(world)
+            match vga_snapshot {
+                VgaRenderSnapshot::Mode13h { pixels, palette } => {
+                    match hash_vga_mode13h(&pixels, &palette) {
+                        Some(tiles) => DisplaySyncSource::Pixels {
+                            width: u32::from(VGA_MODE13H_WIDTH),
+                            height: u32::from(VGA_MODE13H_HEIGHT),
+                            stride: u32::from(VGA_MODE13H_WIDTH).saturating_mul(4),
+                            tiles,
+                        },
+                        None => read_text_source(world),
+                    }
+                }
+                VgaRenderSnapshot::Planar {
+                    width,
+                    height,
+                    bytes_per_row,
+                    planes,
+                    palette,
+                    attribute_palette,
+                    color_plane_enable,
+                } => match hash_vga_planar(
+                    width,
+                    height,
+                    bytes_per_row,
+                    &planes,
+                    &palette,
+                    &attribute_palette,
+                    color_plane_enable,
+                ) {
+                    Some(tiles) => DisplaySyncSource::Pixels {
+                        width: u32::from(width),
+                        height: u32::from(height),
+                        stride: u32::from(width).saturating_mul(4),
+                        tiles,
+                    },
+                    None => read_text_source(world),
+                },
+                VgaRenderSnapshot::Off => read_text_source(world),
+            }
         };
         (runtime, source)
     };
@@ -3455,6 +3619,55 @@ pub fn display_info(world_id: u64, out: &mut VmmDisplayInfo) -> Result<(), VmErr
     Ok(())
 }
 
+/// Validated pixel rectangle window shared by the VBE and VGA readers.
+struct PixelRectWindow {
+    row_width: usize,
+    start_pixel: usize,
+    skip: usize,
+    count: usize,
+    end_pixel: usize,
+}
+
+/// Validates a display read rectangle and computes its pixel window.
+fn pixel_rect_window(
+    req: &VmmDisplayReadRequest,
+    model_width: u32,
+    model_height: u32,
+    limit: usize,
+) -> Option<PixelRectWindow> {
+    let width = req.width;
+    let height = req.height;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let right = req.x.checked_add(width)?;
+    let bottom = req.y.checked_add(height)?;
+    if right > model_width || bottom > model_height {
+        return None;
+    }
+    let total_pixels = (width as usize).checked_mul(height as usize)?;
+    let total_bytes = total_pixels.checked_mul(4)?;
+    let offset = req.offset as usize;
+    if offset >= total_bytes {
+        return None;
+    }
+    let count = core::cmp::min(limit, total_bytes - offset);
+    let start_pixel = offset / 4;
+    let skip = offset % 4;
+    let end_pixel = if count == 0 {
+        start_pixel
+    } else {
+        (offset + count + 3) / 4
+    };
+    Some(PixelRectWindow {
+        row_width: width as usize,
+        start_pixel,
+        skip,
+        count,
+        end_pixel,
+    })
+}
+
 /// Copies a bounded byte range of a pixel rectangle, converting from the
 /// guest LFB layout to XRGB8888 (`out` is byte-addressed and may start in
 /// the middle of a pixel).
@@ -3468,43 +3681,24 @@ fn read_pixel_rect(
     out: &mut [u8],
     limit: usize,
 ) -> Option<usize> {
-    let width = req.width;
-    let height = req.height;
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let right = req.x.checked_add(width)?;
-    let bottom = req.y.checked_add(height)?;
-    if right > model_width || bottom > model_height {
-        return None;
-    }
     if cfg.width as u32 != model_width || cfg.height as u32 != model_height {
         return None;
     }
-    let src_bpp = cfg.format.bytes_per_pixel() as usize;
-    let total_pixels = (width as usize).checked_mul(height as usize)?;
-    let total_bytes = total_pixels.checked_mul(4)?;
-    let offset = req.offset as usize;
-    if offset >= total_bytes {
-        return None;
-    }
-    let count = core::cmp::min(limit, total_bytes - offset);
-    if count == 0 {
+    let window = pixel_rect_window(req, model_width, model_height, limit)?;
+    if window.count == 0 {
         return Some(0);
     }
-    let start_pixel = offset / 4;
-    let skip = offset % 4;
-    let end_pixel = (offset + count + 3) / 4;
-    let mut pixels: Vec<u32> = Vec::with_capacity(end_pixel - start_pixel);
-    let row_bytes = (width as usize).checked_mul(src_bpp)?;
+    let src_bpp = cfg.format.bytes_per_pixel() as usize;
+    let mut pixels: Vec<u32> = Vec::with_capacity(window.end_pixel - window.start_pixel);
+    let row_bytes = window.row_width.checked_mul(src_bpp)?;
     let mut src_row = alloc::vec![0u8; row_bytes];
-    let first_row = start_pixel / (width as usize);
-    let last_row = (end_pixel - 1) / (width as usize);
+    let first_row = window.start_pixel / window.row_width;
+    let last_row = (window.end_pixel - 1) / window.row_width;
     for row in first_row..=last_row {
-        let row_first = row * (width as usize);
-        let row_end = row_first + width as usize;
-        let p0 = core::cmp::max(start_pixel, row_first) - row_first;
-        let p1 = core::cmp::min(end_pixel, row_end) - row_first;
+        let row_first = row * window.row_width;
+        let row_end = row_first + window.row_width;
+        let p0 = core::cmp::max(window.start_pixel, row_first) - row_first;
+        let p1 = core::cmp::min(window.end_pixel, row_end) - row_first;
         if p1 <= p0 {
             continue;
         }
@@ -3524,7 +3718,101 @@ fn read_pixel_rect(
             )?);
         }
     }
-    display::copy_pixel_bytes(&pixels, skip, &mut out[..count])
+    display::copy_pixel_bytes(&pixels, window.skip, &mut out[..window.count])
+}
+
+/// Pixel source used by [`display_read`] for the VGA device model.
+enum VgaReadSource {
+    Mode13h {
+        palette: [u8; 768],
+    },
+    Planar {
+        width: u16,
+        height: u16,
+        attribute_palette: [u8; 16],
+        color_plane_enable: u8,
+        palette: [u8; 768],
+    },
+}
+
+/// Copies a bounded rectangle from the VGA device model, converting pixels
+/// through the attribute/DAC palettes. Used with the runtime lock held for a
+/// bounded (`VMM_DISPLAY_MAX_READ`, <= 64 KiB) rectangle; no full framebuffer
+/// copy is allocated.
+fn read_vga_pixel_rect(
+    vga: &Vga,
+    source: &VgaReadSource,
+    req: &VmmDisplayReadRequest,
+    model_width: u32,
+    model_height: u32,
+    out: &mut [u8],
+    limit: usize,
+) -> Option<usize> {
+    let (source_width, source_height, palette, planar) = match source {
+        VgaReadSource::Mode13h { palette } => (
+            u32::from(VGA_MODE13H_WIDTH),
+            u32::from(VGA_MODE13H_HEIGHT),
+            palette,
+            None,
+        ),
+        VgaReadSource::Planar {
+            width,
+            height,
+            attribute_palette,
+            color_plane_enable,
+            palette,
+        } => (
+            u32::from(*width),
+            u32::from(*height),
+            palette,
+            Some((attribute_palette, *color_plane_enable)),
+        ),
+    };
+    if source_width != model_width || source_height != model_height {
+        return None;
+    }
+    let window = pixel_rect_window(req, model_width, model_height, limit)?;
+    if window.count == 0 {
+        return Some(0);
+    }
+    let first_row = window.start_pixel / window.row_width;
+    let last_row = (window.end_pixel - 1) / window.row_width;
+    let mut pixels: Vec<u32> = Vec::with_capacity(window.end_pixel - window.start_pixel);
+    let bytes_per_row = (source_width as usize + 7) / 8;
+    for row in first_row..=last_row {
+        let row_first = row * window.row_width;
+        let row_end = row_first + window.row_width;
+        let p0 = core::cmp::max(window.start_pixel, row_first) - row_first;
+        let p1 = core::cmp::min(window.end_pixel, row_end) - row_first;
+        if p1 <= p0 {
+            continue;
+        }
+        let gy = req.y as usize + row;
+        let gx0 = req.x as usize + p0;
+        for gx in gx0..gx0 + (p1 - p0) {
+            let pixel = if let Some((attribute_palette, color_plane_enable)) = planar {
+                let byte_index = gy * bytes_per_row + (gx >> 3);
+                let plane_bytes = [
+                    vga.plane_byte(0, byte_index as u32),
+                    vga.plane_byte(1, byte_index as u32),
+                    vga.plane_byte(2, byte_index as u32),
+                    vga.plane_byte(3, byte_index as u32),
+                ];
+                display::planar_pixel_xrgb(
+                    plane_bytes,
+                    display::planar_bit(gx as u32),
+                    color_plane_enable,
+                    attribute_palette,
+                    palette,
+                )
+            } else {
+                let index = gy * usize::from(VGA_MODE13H_WIDTH) + gx;
+                display::decode_indexed_pixel(vga.linear_byte(index as u32), palette)
+            };
+            pixels.push(pixel);
+        }
+    }
+    display::copy_pixel_bytes(&pixels, window.skip, &mut out[..window.count])
 }
 
 /// Reads a rectangle of the display model (`SYS_VMM_DISPLAY_READ`).
@@ -3534,10 +3822,11 @@ fn read_pixel_rect(
 /// by the syscall layer) and bounds the rectangle to the grid or framebuffer.
 /// In text mode bytes are copied from the row-major cell payload; in pixel
 /// mode XRGB8888 bytes are decoded from the guest LFB (`stride`-aware, 32/24/
-/// 16/15 bpp, and 8 bpp indexed through the VGA DAC palette) or from the VGA
-/// mode 13h framebuffer at `0xA0000`, rectangle row by row. `req.offset` is
-/// a byte offset into the rectangle payload and may fall in the middle of a
-/// cell or pixel, limited by `out.len()` and [`VMM_DISPLAY_MAX_READ`].
+/// 16/15 bpp, and 8 bpp indexed through the VGA DAC palette), from the VGA
+/// device model (mode 13h or planar 16-color), rectangle row by row.
+/// `req.offset` is a byte offset into the rectangle payload and may fall in
+/// the middle of a cell or pixel, limited by `out.len()` and
+/// [`VMM_DISPLAY_MAX_READ`].
 pub fn display_read(
     world_id: u64,
     req: &VmmDisplayReadRequest,
@@ -3553,54 +3842,82 @@ pub fn display_read(
     }
     let runtime_arc = Arc::clone(&world.runtime);
     let limit = core::cmp::min(out.len(), VMM_DISPLAY_MAX_READ as usize);
-    let (model_width, model_height, cfg, palette) = {
-        let runtime = runtime_arc.lock();
-        if req.seq != runtime.display.seq() {
-            return Err(VmError::Busy);
+    let runtime = runtime_arc.lock();
+    if req.seq != runtime.display.seq() {
+        return Err(VmError::Busy);
+    }
+    match runtime.display.mode() {
+        VMM_DISPLAY_MODE_TEXT => {
+            let cells = runtime
+                .display
+                .read_cells(req.x, req.y, req.width, req.height)
+                .ok_or(VmError::Map(MapError::InvalidRange))?;
+            return crate::s9vm::display::copy_cells_bytes(
+                &cells,
+                req.offset as usize,
+                &mut out[..limit],
+            )
+            .ok_or(VmError::Map(MapError::InvalidRange));
         }
-        match runtime.display.mode() {
-            VMM_DISPLAY_MODE_TEXT => {
-                let cells = runtime
-                    .display
-                    .read_cells(req.x, req.y, req.width, req.height)
-                    .ok_or(VmError::Map(MapError::InvalidRange))?;
-                return crate::s9vm::display::copy_cells_bytes(
-                    &cells,
-                    req.offset as usize,
-                    &mut out[..limit],
+        VMM_DISPLAY_MODE_PIXELS => {
+            let model_width = runtime.display.width();
+            let model_height = runtime.display.height();
+            let devices = runtime.machine.devices();
+            let palette = devices.vga.palette_rgb();
+            if let Some(cfg) = devices.vbe.config() {
+                drop(runtime);
+                return read_pixel_rect(
+                    world,
+                    &cfg,
+                    &palette,
+                    req,
+                    model_width,
+                    model_height,
+                    out,
+                    limit,
                 )
                 .ok_or(VmError::Map(MapError::InvalidRange));
             }
-            VMM_DISPLAY_MODE_PIXELS => {
-                let devices = runtime.machine.devices();
-                let cfg = match devices.vbe.config() {
-                    Some(cfg) => Some(cfg),
-                    None if devices.vga.mode_13h() => Some(mode_13h_config()),
-                    None => None,
-                };
-                let palette = devices.vga.palette_rgb();
-                (
-                    runtime.display.width(),
-                    runtime.display.height(),
-                    cfg,
+            if let Some((width, height)) = devices.vga.planar_geometry() {
+                let mut attribute_palette = [0u8; 16];
+                for (index, entry) in attribute_palette.iter_mut().enumerate() {
+                    *entry = devices.vga.attribute_color(index as u8);
+                }
+                let source = VgaReadSource::Planar {
+                    width,
+                    height,
+                    attribute_palette,
+                    color_plane_enable: devices.vga.color_plane_enable(),
                     palette,
+                };
+                return read_vga_pixel_rect(
+                    &devices.vga,
+                    &source,
+                    req,
+                    model_width,
+                    model_height,
+                    out,
+                    limit,
                 )
+                .ok_or(VmError::Map(MapError::InvalidRange));
             }
-            _ => return Err(VmError::Map(MapError::InvalidRange)),
+            if devices.vga.mode_13h() {
+                let source = VgaReadSource::Mode13h { palette };
+                return read_vga_pixel_rect(
+                    &devices.vga,
+                    &source,
+                    req,
+                    model_width,
+                    model_height,
+                    out,
+                    limit,
+                )
+                .ok_or(VmError::Map(MapError::InvalidRange));
+            }
+            Err(VmError::Map(MapError::InvalidRange))
         }
-    };
-    let cfg = cfg.ok_or(VmError::Map(MapError::InvalidRange))?;
-    read_pixel_rect(
-        world,
-        &cfg,
-        &palette,
-        req,
-        model_width,
-        model_height,
-        out,
-        limit,
-    )
-    .ok_or(VmError::Map(MapError::InvalidRange))
+        _ => Err(VmError::Map(MapError::InvalidRange)),
+    }
 }
 
 /// Validates one display input event against the ABI contract.

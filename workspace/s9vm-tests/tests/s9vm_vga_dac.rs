@@ -151,7 +151,7 @@ fn snapshot_roundtrips_registers_and_dac_state() {
     let snapshot = model.snapshot_state();
     assert_eq!(
         snapshot.len(),
-        32 + 8 + 16 + 32 + 8 + 2 + 256 * 3
+        32 + 8 + 16 + 32 + 8 + 2 + 256 * 3 + 4 + 4 * 0x10000
     );
     let mut restored = Vga::new();
     assert!(restored.restore_state(&snapshot));

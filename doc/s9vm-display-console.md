@@ -48,7 +48,7 @@ est conservée en parallèle via un onglet vue série / vue graphique.
 
 ### 2.1 Noyau et ABI (`workspace/abi`, `workspace/kernel/src/s9vm`, `syscall`)
 
-- `workspace/abi/src/vmm.rs` : `VMM_ABI_VERSION = 8`, `VMM_DISPLAY_ABI_VERSION = 1`.
+- `workspace/abi/src/vmm.rs` : `VMM_ABI_VERSION = 9`, `VMM_DISPLAY_ABI_VERSION = 1`.
 - `VmmDisplayInfo` (300 octets, alignement 4) : `abi_version, mode, format,
 flags, seq, width, height, stride, cursor_x, cursor_y, rect_count, rects[16]`.
 - `VmmDisplayReadRequest` (32 octets) : `abi_version, seq, x, y, width, height,
@@ -66,7 +66,7 @@ x: i32, y: i32, data: i32`.
 `DISK_WRITE` 609).
 - `workspace/abi/src/syscall.rs` : `SYS_VMM_DISPLAY_INFO = 605`,
 `SYS_VMM_DISPLAY_READ = 606`, `SYS_VMM_DISPLAY_INPUT = 607`,
-`SYS_VMM_DISK_BEGIN = 608`, `SYS_VMM_DISK_WRITE = 609` ;
+`SYS_VMM_DISK_BEGIN = 608`, `SYS_VMM_DISK_WRITE = 609`, `SYS_VMM_LOAD_LINUX = 612` (boot protocol 64 bits, `linuxload.rs`) ;
 `SYS_VMM_MAP_MEM = 562`, `SYS_VMM_LOAD_DISK = 593` inchangés.
 - `workspace/kernel/src/s9vm/mod.rs` : déclare `display`, `keyboard`, et
 réexporte `pub use emulate::{vbe, virtio_gpu, virtio_input};` et
@@ -93,9 +93,10 @@ l'écran ou le curseur change, `read_cells`/`copy_cells_bytes`.
 height, stride, tile_hashes)`, dirty tiles fusionnées en rectangles, repli
 `FULL` si overflow/tout l'écran change, premier sync/géométrie changée/
 transition texte→pixels en `FULL`, mêmes bornes 1024×768, `stride` de sortie
-= largeur × 4. `decode_source_pixel` décode 32/24/16/15 bpp (LE) vers `0x00RRGGBB` ; `decode_source_pixel_with_palette`/`decode_indexed_pixel` decodent 8 bpp via la palette DAC VGA (LFB `Indexed8` et mode 13h).
+= largeur × 4. `decode_source_pixel` décode 32/24/16/15 bpp (LE) vers `0x00RRGGBB` ; `decode_source_pixel_with_palette`/`decode_indexed_pixel` decodent 8 bpp via la palette DAC VGA (LFB `Indexed8` et mode 13h) ; `planar_byte_index`/`planar_bit`/`planar_color_index`/`planar_pixel_xrgb` convertissent les pixels planaires 16 couleurs (plans 0..3, palette attribut puis DAC).
 Helpers d'entrée : `scancode_to_linux_key`, `pointer_button_bits`,
 `pointer_to_absolute_axis`, `pressed_insert/remove/release_all`.
+- `workspace/kernel/src/s9vm/vga.rs`/`emulate.rs` : VGA 4 plans de 64 Kio (`VRAM_LEN = 256 Kio`), latches, pipelines d'écriture/lecture planaire, palette attribut 16 entrées (`attribute_color`) et enable des plans (`color_plane_enable`), géométries planaires reconnues 640×480/320×200/640×200 (`planar_geometry`), mode 13h linéaire (`mode_13h`). La fenêtre `A0000-AFFFF` est laissée non mappée en EPT et piégée dans `handle_mmio_exit` (accès mémoire 1/2/4/8 octets servis octet par octet via `mem_read`/`mem_write` ; `REP MOVS/STOS` exécutés par `execute_string_memory`, budget `MAX_STRING_ITERATIONS = 1024` éléments/exit, budget épuisé avec `RCX != 0` laisse `RIP` sur l'instruction). Le mapping DOS (`dosboot.rs`) garde `00000-9FFFF` et `B0000..` en RAM (texte `B8000` inclus) ; la phase 0/daemon devra utiliser le même trou.
 - `workspace/kernel/src/s9vm/vbe.rs` : Bochs DISPI `0x01CE/0x01CF`, ID
 `0xB0C5`, registres XRES/YRES/BPP/ENABLE/VIRT_WIDTH/VIRT_HEIGHT/X_OFFSET/
 Y_OFFSET, `PixelFormat` (`Indexed8`, 15/16/24/32 bpp), LFB fixe
@@ -115,7 +116,7 @@ ID 18), `new_keyboard`/`new_mouse`/`new_tablet`, files `eventq` (0)/
 `MAX_DISPLAY_INPUT_QUEUE = 64` ; `RELEASE_ALL` prioritaire : vide la file et
 reste seul événement en attente ; file pleine : un pointeur remplace le
 dernier pointeur en attente, le reste est abandonné.
-- `sync_display_text` (nom conservé) : si `vbe::config()` existe, hache la LFB fixe (32/24/16/15 bpp, ou 8 bpp indexé converti via la palette DAC VGA) par lignes lues via `read_guest_bytes` puis `DisplayModel::sync_pixels` ; sinon si `vga.mode_13h()` et `0xA0000` est mappé, utilise le mode pixels 320×200×8 (palette DAC VGA) ; sinon lit la grille texte `0xB8000` et le curseur BDA `0x450` ; LFB non mappée → `OFF`.
+- `sync_display_text` (nom conservé) : ordre VBE > VGA planaire > VGA mode 13h > texte. Si `vbe::config()` existe, hache la LFB fixe (32/24/16/15 bpp, ou 8 bpp indexé converti via la palette DAC VGA) par lignes lues via `read_guest_bytes` puis `DisplayModel::sync_pixels` ; sinon si une géométrie planaire reconnue est active, copie plans/palettes sous verrou runtime puis hache les pixels convertis (attribut + DAC, enable des plans) après relâchement du verrou ; sinon si `vga.mode_13h()`, lit `linear_byte` + palette DAC du modèle VGA (plus de lecture RAM de `0xA0000`) ; sinon lit la grille texte `0xB8000` et le curseur BDA `0x450` ; LFB non mappée → `OFF`.
 - `map_display_lfb` mappe `LFB_BASE` sur `MAX_LFB_BYTES` en lecture/écriture
 (idempotent, refuse `Busy` pendant un run) ; le daemon mappe la même plage
 via `SYS_VMM_MAP_MEM` avant `START`.
@@ -124,8 +125,11 @@ ajoute `VMM_DISPLAY_FLAG_ABSOLUTE` si `virtio_tablet.ready()` (DRIVER_OK du
 pilote invité).
 - `display_read` exige `seq` courant (sinon `VmError::Busy` → `EAGAIN`) ;
 en texte copie les cellules ; en pixels décode la LFB guest (`stride`-aware,
-32/24/16/15 bpp) vers XRGB8888 ligne par ligne, `offset` en octets accepté au
-milieu d'une cellule/pixel, borne `VMM_DISPLAY_MAX_READ`.
+32/24/16/15 bpp), le mode VGA 13h ou le VGA planaire 16 couleurs (modèle VGA,
+palette attribut/DAC, enable des plans) vers XRGB8888 ligne par ligne/fenêtre
+bornée, `offset` en octets accepté au milieu d'une cellule/pixel, borne
+`VMM_DISPLAY_MAX_READ` (≤ 64 Kio ; le verrou runtime n'est tenu que pour cette
+conversion bornée côté VGA).
 - `display_input` valide les drapeaux (KEY bit0, POINTER bits 0..4,
 RELEASE_ALL 0) et met en file.
 - Injection câblée au prochain `RUN` (`prepare_run_devices` →
@@ -252,7 +256,7 @@ des touches pressées borné à 64 ; le webadmin ferme la WS si backlog > 4 lots
 | 1 | Texte VGA 80×25 : modèle noyau, ABI 605-607, broker, WS, canvas | **Codée et câblée** jusqu'au canvas. Tests hôtes/purs uniquement ; pas de test QEMU/navigateur réel. |
 | 2 | VBE Bochs DISPI + LFB fixe, pixels XRGB8888, région partagée, RLE, virtio-gpu | **Câblée** : `vbe`/`virtio_gpu` dans `Devices`/`Machine`, ports `0x1CE/0x1CF` et PCI slot 8/MMIO/IRQ câblés ; mode pixels noyau (tuiles 64×64, dirty rects, 32/24/16/15 bpp), daemon mappe la LFB et lit les pixels guest. ROM SeaVGABIOS Bochs DISPI/VBE reconstruite et intégrée (`seabios-vgabios-bochs-1.17.0.bin`). |
 | 3 | Souris PS/2 et entrées | **Câblée** : `keyboard.mouse` (8042 AUX, IRQ12) et `virtio_keyboard`/`virtio_tablet` dans `Devices` ; injection `display_input` au RUN (clavier virtio/PS2, pointeur tablette/PS2). |
-| 4 | Linux : virtio-gpu, virtio-input clavier/souris/tablette absolue | **Câblée côté hôte** : modèles déclarés, PCI slots 8/9/10, MMIO/lignes/vecteurs, files servies dans `service_device_queues`, disque chunké 512 Mio. Pas de test Linux réel ; bzImage non branché dans le daemon. |
+| 4 | Linux : virtio-gpu, virtio-input clavier/souris/tablette absolue | **Câblée côté hôte** : modèles déclarés, PCI slots 8/9/10, MMIO/lignes/vecteurs, files servies dans `service_device_queues`, disque chunké 512 Mio, chargement Linux bzImage branché (noyau `linuxload.rs`, `SYS_VMM_LOAD_LINUX=612`, détection `HdrS` dans le daemon, registres `boot_protocol_64`). Pas de test Linux réel sous VT-x. |
 
 ## 5. Sécurité et limites
 
@@ -272,12 +276,12 @@ en-tête partagé, JSON borné, statuts typés) ; parseurs testés sans panique.
 - ROM SeaVGABIOS **Bochs DISPI/VBE reconstruite et intégrée**
 (`seabios-vgabios-bochs-1.17.0.bin`, `CONFIG_VGA_BOCHS=y`, 39424 octets) ;
 le modèle VBE noyau cible `0x1CE/0x1CF`.
-- modes VGA planaires 16 couleurs / latches / piégeage `A0000` / `REP` non implémentés ; le VBE linéaire et le mode VGA 13h (linéaire 320×200×8 à `0xA0000`) sont câblés ; la palette DAC VGA est réelle (3C7/3C8/3C9/3C6) et sérialisée dans `S9DEVS4`.
-- bzImage / démarrage Linux direct non branché dans le daemon (modèles purs
-`bzimage`/`linuxboot` existants mais pas le chemin daemon).
-- snapshot `S9DEVS4` inclut VBE, souris PS/2, palette DAC VGA, virtio-gpu et
+- modes VGA planaires 16 couleurs, latches, piégeage EPT `A0000-AFFFF` et `REP MOVS/STOS` sont implémentés (4 plans 64 Kio, rendu via palette attribut/DAC, géométries 640×480/320×200/640×200, budget `MAX_STRING_ITERATIONS = 1024` éléments/exit, mapping DOS avec trou `A0000-AFFFF`) ; le VBE linéaire et le mode VGA 13h (320×200×8 via le modèle VGA) sont câblés ; la palette DAC VGA est réelle (3C7/3C8/3C9/3C6) et sérialisée dans `S9DEVS4` avec latches + VRAM 256 Kio (`VGA_PLANAR_SNAPSHOT_LEN`). Limites restantes du modèle VGA : odd/even non modélisé, mapping mémoire GR6 bits 2-3 non modélisé, read mode 1 partiel (formule compare/mask), bits color-page de la palette attribut non appliqués, autres géométries planaires non reconnues.
+- bzImage Linux : chargement noyau/syscall 612/daemon branché (`linuxload.rs`, `VMM_ABI_VERSION=9`), mais pas de boot réel vérifié sous VT-x ; limites : image/initrd noyau ≤ 16 Mio, RAM invitée planifiée 128 Mio, initrd daemon limité au buffer existant 64 Kio, BSS daemon portée à 16 Mio (mémoire silo à valider).
+- snapshot `S9DEVS4` inclut VBE, souris PS/2, palette DAC VGA, latches et
+VRAM VGA 256 Kio (`VGA_PLANAR_SNAPSHOT_LEN`), virtio-gpu et
 virtio-input ; `S9DEVS3` reste lisible (sans ces champs, palette DAC remise à
-zéro et nouveaux modèles réinitialisés).
+zéro, VRAM/latches à zéro et nouveaux modèles réinitialisés).
 - LFB suppose les offsets x/y nuls ; le 8 bpp indexé utilise la palette DAC VGA (pas de palette VBE dédiée) ;
 pas de test runtime QEMU/navigateur ; pointeur absolu navigateur activé
 seulement si le noyau/daemon annonce `ABSOLUTE` (tablette virtio prête après
@@ -294,11 +298,16 @@ Tests purs/hôtes présents (aucun test QEMU ni navigateur réel) :
 - `workspace/s9vm-tests/tests/s9vm_display.rs` — 10 tests : layout ABI,
 dirty rects/fusion/overflow `FULL`, curseur, `read_cells`, offsets mi-cellule,
 mode `OFF`.
-- `workspace/s9vm-tests/tests/s9vm_display_pixels.rs` — 13 tests : sync
+- `workspace/s9vm-tests/tests/s9vm_display_pixels.rs` — 15 tests : sync
 pixels/full initial, hashes stables, dirty tiles/fusion, clamp bord,
 overflow/plein écran → `FULL`, géométrie invalide, transition texte↔pixels,
-`copy_pixel_bytes`, formats 32/24/16/15 bpp, `hash_bytes`, mapping scancodes,
-pointeur, touches pressées.
+`copy_pixel_bytes`, formats 32/24/16/15 bpp, conversion planaire
+index4→attribut→DAC, `hash_bytes`, mapping scancodes, pointeur, touches
+pressées.
+- `workspace/s9vm-tests/tests/s9vm_vga_planar.rs` (12), `s9vm_decode_rep.rs`
+et `s9vm_emulate.rs` couvrent le modèle planaire, le décodage REP et les
+exits EPT VGA (MOV lecture/écriture multi-octets, REP STOSB budget/DF,
+REP MOVSB VGA↔RAM).
 - `workspace/s9vm-tests/tests/s9vm_display_devices.rs` — 24 tests : VBE,
 souris PS/2, virtio-gpu, virtio-input.
 - `workspace/s9vm-tests/tests/s9vm_display_wiring.rs` — 4 tests : ports VBE
@@ -308,7 +317,7 @@ clavier/souris 8042, identités PCI GPU/INPUT.
 tailles structs display et constantes disque).
 - `workspace/s9vm-tests/tests/s9vm_virtio_blk.rs` — 28 tests (dont
 `resize_disk`/`write_disk_range`), `s9vm_emulate.rs` (round-trip S9DEVS4,
-legacy S9DEVS3 et rejets),
+legacy S9DEVS3, rejets, exits EPT VGA/REP),
 `s9vm_pci.rs` (50), `s9vm_keyfeed.rs` (8).
 - `workspace/components/s9vm-control/src/lib.rs` — 24 tests (display
 roundtrips/layouts/région).

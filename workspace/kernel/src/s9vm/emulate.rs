@@ -59,7 +59,7 @@ use alloc::vec::Vec;
 
 use super::{
     apic::{reg as apic_reg, x2apic, LocalApic, TSC_DEADLINE_MSR},
-    decode::{self, Decoded, MemoryAccess, PortAccess},
+    decode::{self, Decoded, MemoryAccess, PortAccess, StringAccess, StringOp},
     dma::{self, Dma},
     exit::ExitClass,
     fdc::{self, FloppyController},
@@ -663,6 +663,246 @@ impl<'a> MemoryView<'a> {
         )
         .map_err(|_| EmuError::BadInstruction)
     }
+}
+
+/// Returns the VGA window offset for a guest-physical address inside
+/// `A0000-AFFFF`.
+fn vga_aperture_offset(gpa: u64) -> Option<u32> {
+    let offset = gpa.checked_sub(VGA_APERTURE_BASE)?;
+    (offset < VGA_APERTURE_LEN).then_some(offset as u32)
+}
+
+/// Executes one decoded `MOVS`/`STOS` memory instruction, routing accesses in
+/// the VGA `A0000-AFFFF` aperture through the 8-bit VGA model and other
+/// accesses through guest physical memory.
+///
+/// Address and counter width follow the architectural address size: 16 bits
+/// in real/16-bit protected mode, 32 bits with `0x67` in 64-bit mode, 64 bits
+/// otherwise. The direction flag selects increment/decrement. A repeated
+/// instruction stops after [`MAX_STRING_ITERATIONS`] elements and leaves `RIP`
+/// on the instruction when `RCX != 0` so the next exit resumes it; on a memory
+/// fault it also leaves `RIP` on the instruction and returns `false` after
+/// committing only the elements that completed. Returns `true` when the exit
+/// was consumed (at least the first iteration touched VGA, or `RCX == 0`).
+pub fn execute_string_memory(
+    devices: &mut Devices,
+    view: &mut MemoryView<'_>,
+    guest: &mut dyn GuestContext,
+    access: &StringAccess,
+) -> bool {
+    if !matches!(access.size, 1 | 2 | 4 | 8) {
+        return false;
+    }
+    let address_bits = if guest.default_16bit() {
+        if access.address_size_override {
+            32
+        } else {
+            16
+        }
+    } else if access.address_size_override {
+        32
+    } else {
+        64
+    };
+    let mask = address_mask(address_bits);
+    let size = access.size;
+    let source_base = guest.ds_base();
+    let dest_base = guest.es_base();
+    let mut si = guest.gpr(6) & mask;
+    let mut di = guest.gpr(7) & mask;
+    let mut count = if access.repeat { guest.gpr(1) & mask } else { 1 };
+    let negative = guest.rflags() & (1 << 10) != 0;
+    let step = if negative {
+        -i64::from(size)
+    } else {
+        i64::from(size)
+    };
+
+    // Reject a non-VGA string edge before mutating any state. The EPT exit
+    // is only ours when this instruction actually reaches the VGA window.
+    if access.repeat && count == 0 {
+        guest.set_rip(access.next_rip);
+        return true;
+    }
+    let source_vga =
+        access.op == StringOp::Movs && linear_touches_vga(view, source_base, si, size);
+    let dest_vga = linear_touches_vga(view, dest_base, di, size);
+    if !source_vga && !dest_vga {
+        return false;
+    }
+
+    let mut iterations = if access.repeat {
+        core::cmp::min(count, MAX_STRING_ITERATIONS)
+    } else {
+        1
+    };
+    while iterations != 0 {
+        if access.op == StringOp::Movs {
+            let Some((value, _)) = read_element_linear(devices, view, source_base, si, size) else {
+                return false;
+            };
+            if write_element_linear(devices, view, dest_base, di, size, value).is_none() {
+                return false;
+            }
+        } else if write_element_linear(devices, view, dest_base, di, size, guest.gpr(0)).is_none()
+        {
+            return false;
+        }
+        si = (si as i64).wrapping_add(step) as u64 & mask;
+        di = (di as i64).wrapping_add(step) as u64 & mask;
+        if access.repeat {
+            count -= 1;
+            write_address_register(guest, 1, count, address_bits);
+        }
+        write_address_register(guest, 6, si, address_bits);
+        write_address_register(guest, 7, di, address_bits);
+        iterations -= 1;
+        if access.repeat && count == 0 {
+            guest.set_rip(access.next_rip);
+            return true;
+        }
+    }
+    if !access.repeat {
+        guest.set_rip(access.next_rip);
+    }
+    true
+}
+
+/// Mask for an address/counter width in bits.
+const fn address_mask(bits: u8) -> u64 {
+    match bits {
+        16 => 0xFFFF,
+        32 => 0xFFFF_FFFF,
+        _ => u64::MAX,
+    }
+}
+
+/// Updates an address/counter register for the architectural operand width.
+/// 32-bit writes zero-extend, 16-bit writes preserve the upper bits.
+fn write_address_register(
+    guest: &mut dyn GuestContext,
+    register: u8,
+    value: u64,
+    bits: u8,
+) {
+    match bits {
+        16 => {
+            let current = guest.gpr(register);
+            guest.set_gpr(register, (current & !0xFFFF) | (value & 0xFFFF));
+        }
+        32 => guest.set_gpr(register, value & 0xFFFF_FFFF),
+        _ => guest.set_gpr(register, value),
+    }
+}
+
+/// True when any byte of one element at `base:index` translates into the VGA
+/// aperture. Translation only, no device side effects.
+fn linear_touches_vga(
+    view: &mut MemoryView<'_>,
+    base: u64,
+    index: u64,
+    size: u8,
+) -> bool {
+    for offset in 0..u64::from(size) {
+        let Some(linear) = base.checked_add(index).and_then(|a| a.checked_add(offset)) else {
+            continue;
+        };
+        if let Some(gpa) = view.translate_gpa(linear) {
+            if vga_aperture_offset(gpa).is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Reads one element byte-by-byte from VGA or guest physical memory.
+fn read_element_linear(
+    devices: &mut Devices,
+    view: &mut MemoryView<'_>,
+    base: u64,
+    index: u64,
+    size: u8,
+) -> Option<(u64, bool)> {
+    let mut value = 0u64;
+    let mut touched_vga = false;
+    for offset in 0..u64::from(size) {
+        let linear = base.checked_add(index)?.checked_add(offset)?;
+        let gpa = view.translate_gpa(linear)?;
+        let byte = if let Some(vga_offset) = vga_aperture_offset(gpa) {
+            touched_vga = true;
+            devices.vga.mem_read(vga_offset)
+        } else {
+            let mut byte = [0u8; 1];
+            if !view.read_physical(gpa, &mut byte) {
+                return None;
+            }
+            byte[0]
+        };
+        value |= u64::from(byte) << (8 * offset);
+    }
+    Some((value, touched_vga))
+}
+
+/// Writes one element byte-by-byte to VGA or guest physical memory.
+fn write_element_linear(
+    devices: &mut Devices,
+    view: &mut MemoryView<'_>,
+    base: u64,
+    index: u64,
+    size: u8,
+    value: u64,
+) -> Option<bool> {
+    let mut touched_vga = false;
+    for offset in 0..u64::from(size) {
+        let linear = base.checked_add(index)?.checked_add(offset)?;
+        let gpa = view.translate_gpa(linear)?;
+        let byte = ((value >> (8 * offset)) & 0xFF) as u8;
+        if let Some(vga_offset) = vga_aperture_offset(gpa) {
+            touched_vga = true;
+            devices.vga.mem_write(vga_offset, byte);
+        } else if !view.write_physical(gpa, &[byte]) {
+            return None;
+        }
+    }
+    Some(touched_vga)
+}
+
+/// Applies one decoded memory access to the VGA aperture byte-by-byte.
+///
+/// The VGA window is 8-bit: wider accesses are split into little-endian byte
+/// lanes at consecutive offsets modulo 64 KiB. Reads go through the normal
+/// register-extension path, writes use the immediate/register source.
+fn serve_vga_memory(
+    devices: &mut Devices,
+    guest: &mut dyn GuestContext,
+    access: &MemoryAccess,
+    gpa: u64,
+) -> bool {
+    if access.register_size == 0 || !matches!(access.size, 1 | 2 | 4 | 8) {
+        return false;
+    }
+    let Some(base_offset) = vga_aperture_offset(gpa) else {
+        return false;
+    };
+    if access.write {
+        let value = access
+            .immediate
+            .unwrap_or_else(|| guest.gpr(access.register));
+        for lane in 0..usize::from(access.size) {
+            let offset = base_offset.wrapping_add(lane as u32) & 0xFFFF;
+            devices.vga.mem_write(offset, (value >> (8 * lane)) as u8);
+        }
+    } else {
+        let mut value = 0u64;
+        for lane in 0..usize::from(access.size) {
+            let offset = base_offset.wrapping_add(lane as u32) & 0xFFFF;
+            let byte = devices.vga.mem_read(offset);
+            value |= u64::from(byte) << (8 * lane);
+        }
+        write_extended_register(guest, access, value);
+    }
+    true
 }
 
 impl QueueMemory for MemoryView<'_> {
@@ -1535,6 +1775,18 @@ fn handle_cr_exit(
 /// loop only regains control between instructions).
 const MAX_STRING_IO_ELEMENTS: u64 = 1 << 20;
 
+/// Base of the legacy VGA 64 KiB aperture (`A0000-AFFFF`).
+pub const VGA_APERTURE_BASE: u64 = 0xA0000;
+/// Length of the legacy VGA 64 KiB aperture (`A0000-AFFFF`).
+pub const VGA_APERTURE_LEN: u64 = 0x10000;
+/// Maximum string elements replayed per exit.
+///
+/// A guest `REP` loop touching the VGA window is restarted on the next exit
+/// when this budget is exhausted with `RCX != 0`, so a huge count cannot
+/// monopolise the host inside one exit (at most 1024 elements / 8 KiB of
+/// qwords per exit).
+pub const MAX_STRING_ITERATIONS: u64 = 1024;
+
 /// Handles an I/O instruction exit (`IN`/`OUT`).
 fn handle_port_exit(
     devices: &mut Devices,
@@ -2264,8 +2516,18 @@ fn handle_mmio_exit(
     if (qualification >> 2) & 0x1 != 0 {
         return Ok(false);
     }
-    let Decoded::Memory(access) = view.fetch(guest)? else {
-        return Ok(false);
+    let access = match view.fetch(guest)? {
+        Decoded::Memory(access) => access,
+        Decoded::String(access) => {
+            if vga_aperture_offset(address).is_none() {
+                return Ok(false);
+            }
+            if !execute_string_memory(devices, view, guest, &access) {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        _ => return Ok(false),
     };
     // CMP/TEST probes need architectural flag updates. They are deliberately
     // left to policy rather than performing a device read with wrong flags.
@@ -2283,6 +2545,13 @@ fn handle_mmio_exit(
     }
     gpa.checked_add(u64::from(access.size))
         .ok_or(EmuError::Unmapped)?;
+    if vga_aperture_offset(gpa).is_some() {
+        if !serve_vga_memory(devices, guest, &access, gpa) {
+            return Ok(false);
+        }
+        guest.set_rip(access.next_rip);
+        return Ok(true);
+    }
     let Some(page) = device_page(gpa) else {
         // A PCI function BAR is not a fixed device page: resolve the translated
         // guest-physical address through the bridge's live placement map.

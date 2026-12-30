@@ -158,6 +158,7 @@ struct TestGuest {
     rip: u64,
     cr3: u64,
     paging: bool,
+    rflags: u64,
 }
 
 impl TestGuest {
@@ -167,6 +168,7 @@ impl TestGuest {
             rip,
             cr3: GUEST_PML4,
             paging: true,
+            rflags: 0,
         }
     }
 }
@@ -194,6 +196,10 @@ impl GuestContext for TestGuest {
 
     fn paging(&self) -> bool {
         self.paging
+    }
+
+    fn rflags(&self) -> u64 {
+        self.rflags
     }
 }
 
@@ -3378,4 +3384,328 @@ fn pci_virtio_msix_notification_reaches_local_apic() {
         Some(0x33),
         "the MSI-X message must be injected into the local APIC"
     );
+}
+
+fn enable_vga_chain4(devices: &mut Devices) {
+    devices.vga.write(0x3C4, 4);
+    devices.vga.write(0x3C5, 0x0E);
+}
+
+#[test]
+fn ept_vga_aperture_serves_mov_write_and_read_byte_lanes() {
+    let mut memory = machine();
+    let mut devices = Devices::new();
+    enable_vga_chain4(&mut devices);
+    let mut apic = apic::LocalApic::new(0);
+    let base = emulate::VGA_APERTURE_BASE;
+
+    // mov [rsi], al
+    let rip = load_code(&mut memory, &[0x88, 0x06]);
+    let mut guest = TestGuest::new(rip);
+    guest.paging = false;
+    guest.regs[0] = 0x5A;
+    guest.regs[6] = base + 0x123;
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b010,
+            base + 0x123,
+        )
+        .expect("vga byte write"));
+    }
+    assert_eq!(guest.rip, rip + 2);
+    assert_eq!(devices.vga.linear_byte(0x123), 0x5A);
+
+    // mov [rsi], eax splits into four little-endian byte lanes.
+    let rip = load_code(&mut memory, &[0x89, 0x06]);
+    guest.rip = rip;
+    guest.regs[0] = 0x1122_3344;
+    guest.regs[6] = base + 0x200;
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b010,
+            base + 0x200,
+        )
+        .expect("vga dword write"));
+    }
+    assert_eq!(
+        [
+            devices.vga.linear_byte(0x200),
+            devices.vga.linear_byte(0x201),
+            devices.vga.linear_byte(0x202),
+            devices.vga.linear_byte(0x203),
+        ],
+        [0x44, 0x33, 0x22, 0x11]
+    );
+
+    // mov eax, [rsi] reads the same little-endian lanes and zero-extends.
+    let rip = load_code(&mut memory, &[0x8B, 0x06]);
+    guest.rip = rip;
+    guest.regs[0] = 0xFFFF_FFFF_FFFF_FFFF;
+    guest.regs[6] = base + 0x200;
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b001,
+            base + 0x200,
+        )
+        .expect("vga dword read"));
+    }
+    assert_eq!(guest.regs[0], 0x1122_3344);
+    assert_eq!(guest.rip, rip + 2);
+}
+
+#[test]
+fn ept_vga_rep_stosb_writes_and_respects_budget() {
+    let mut memory = machine();
+    let mut devices = Devices::new();
+    enable_vga_chain4(&mut devices);
+    let mut apic = apic::LocalApic::new(0);
+    let base = emulate::VGA_APERTURE_BASE;
+    let rip = load_code(&mut memory, &[0xF3, 0xAA]);
+    let mut guest = TestGuest::new(rip);
+    guest.paging = false;
+    guest.regs[0] = 0x41;
+    guest.regs[1] = 4;
+    guest.regs[7] = base + 0x100;
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b010,
+            base + 0x100,
+        )
+        .expect("rep stosb"));
+    }
+    assert_eq!(guest.rip, rip + 2);
+    assert_eq!(guest.regs[1], 0);
+    assert_eq!(guest.regs[7], base + 0x104);
+    for offset in 0x100..0x104 {
+        assert_eq!(devices.vga.linear_byte(offset), 0x41);
+    }
+
+    // Budget exhaustion leaves RIP on the instruction for the next exit.
+    let count = emulate::MAX_STRING_ITERATIONS + 5;
+    guest.rip = rip;
+    guest.regs[1] = count;
+    guest.regs[7] = base + 0x400;
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b010,
+            base + 0x400,
+        )
+        .expect("rep stosb budget"));
+    }
+    assert_eq!(guest.rip, rip);
+    assert_eq!(guest.regs[1], 5);
+    assert_eq!(guest.regs[7], base + 0x400 + emulate::MAX_STRING_ITERATIONS);
+    let remainder_address = guest.regs[7];
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b010,
+            remainder_address,
+        )
+        .expect("rep stosb remainder"));
+    }
+    assert_eq!(guest.rip, rip + 2);
+    assert_eq!(guest.regs[1], 0);
+    assert_eq!(devices.vga.linear_byte(0x400), 0x41);
+    assert_eq!(
+        devices.vga.linear_byte(0x400 + (count - 1) as u32),
+        0x41
+    );
+}
+
+#[test]
+fn ept_vga_rep_stosb_honours_direction_flag() {
+    let mut memory = machine();
+    let mut devices = Devices::new();
+    enable_vga_chain4(&mut devices);
+    let mut apic = apic::LocalApic::new(0);
+    let base = emulate::VGA_APERTURE_BASE;
+    let rip = load_code(&mut memory, &[0xF3, 0xAA]);
+    let mut guest = TestGuest::new(rip);
+    guest.paging = false;
+    guest.rflags = 1 << 10;
+    guest.regs[0] = 0x33;
+    guest.regs[1] = 2;
+    guest.regs[7] = base + 0x300;
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b010,
+            base + 0x300,
+        )
+        .expect("rep stosb down"));
+    }
+    assert_eq!(guest.rip, rip + 2);
+    assert_eq!(guest.regs[7], base + 0x2FE);
+    assert_eq!(devices.vga.linear_byte(0x300), 0x33);
+    assert_eq!(devices.vga.linear_byte(0x2FF), 0x33);
+}
+
+#[test]
+fn ept_vga_rep_movsb_copies_both_directions() {
+    let mut memory = machine();
+    let mut devices = Devices::new();
+    enable_vga_chain4(&mut devices);
+    let mut apic = apic::LocalApic::new(0);
+    let base = emulate::VGA_APERTURE_BASE;
+    for i in 0..4u32 {
+        devices.vga.write_linear_byte(0x300 + i, 0xA0 + i as u8);
+    }
+    let rip = load_code(&mut memory, &[0xF3, 0xA4]);
+    let mut guest = TestGuest::new(rip);
+    guest.paging = false;
+    guest.regs[1] = 4;
+    guest.regs[6] = base + 0x300;
+    guest.regs[7] = DATA_PAGE;
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b001,
+            base + 0x300,
+        )
+        .expect("rep movsb from vga"));
+    }
+    assert_eq!(guest.rip, rip + 2);
+    assert_eq!(guest.regs[6], base + 0x304);
+    assert_eq!(guest.regs[7], DATA_PAGE + 4);
+    assert_eq!(guest.regs[1], 0);
+    assert_eq!(
+        &memory.bytes[DATA_PAGE as usize..DATA_PAGE as usize + 4],
+        &[0xA0, 0xA1, 0xA2, 0xA3]
+    );
+
+    device_write_guest(&mut memory, DATA_PAGE + 0x10, &[0x50, 0x51, 0x52, 0x53]);
+    guest.rip = rip;
+    guest.regs[1] = 4;
+    guest.regs[6] = DATA_PAGE + 0x10;
+    guest.regs[7] = base + 0x500;
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b010,
+            base + 0x500,
+        )
+        .expect("rep movsb to vga"));
+    }
+    assert_eq!(guest.rip, rip + 2);
+    assert_eq!(guest.regs[1], 0);
+    for i in 0..4u32 {
+        assert_eq!(devices.vga.linear_byte(0x500 + i), 0x50 + i as u8);
+    }
+}
+
+#[test]
+fn ept_vga_rep_stosb_address_size_override_zero_extends_counters() {
+    let mut memory = machine();
+    let mut devices = Devices::new();
+    enable_vga_chain4(&mut devices);
+    let mut apic = apic::LocalApic::new(0);
+    let base = emulate::VGA_APERTURE_BASE;
+    let rip = load_code(&mut memory, &[0x67, 0xF3, 0xAA]);
+    let mut guest = TestGuest::new(rip);
+    guest.paging = false;
+    guest.regs[0] = 0x77;
+    guest.regs[1] = 0x1_0000_0003;
+    guest.regs[7] = 0x1_0000_0000 | (base + 0x600);
+    {
+        let mut memory_view = view(&mut memory, &guest);
+        assert!(handle_exit(
+            &mut devices,
+            &mut apic,
+            &mut memory_view,
+            &mut guest,
+            ExitClass::EptViolation,
+            0b010,
+            base + 0x600,
+        )
+        .expect("rep stosb 32-bit"));
+    }
+    assert_eq!(guest.rip, rip + 3);
+    assert_eq!(guest.regs[1], 0);
+    assert_eq!(guest.regs[7], base + 0x603);
+    assert_eq!(devices.vga.linear_byte(0x600), 0x77);
+    assert_eq!(devices.vga.linear_byte(0x602), 0x77);
+    assert_eq!(devices.vga.linear_byte(0x603), 0);
+}
+
+#[test]
+fn ept_string_outside_vga_is_not_consumed() {
+    let mut memory = machine();
+    let mut devices = Devices::new();
+    enable_vga_chain4(&mut devices);
+    let mut apic = apic::LocalApic::new(0);
+    let rip = load_code(&mut memory, &[0xF3, 0xAA]);
+    let mut guest = TestGuest::new(rip);
+    guest.paging = false;
+    guest.regs[0] = 0x11;
+    guest.regs[1] = 1;
+    guest.regs[7] = DATA_PAGE;
+    let mut memory_view = view(&mut memory, &guest);
+    assert!(!handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut memory_view,
+        &mut guest,
+        ExitClass::EptViolation,
+        0b010,
+        DATA_PAGE,
+    )
+    .expect("outside vga"));
+    assert_eq!(guest.rip, rip);
+    assert_eq!(guest.regs[1], 1);
+}
+
+fn device_write_guest(memory: &mut TestMemory, gpa: u64, bytes: &[u8]) {
+    let start = gpa as usize;
+    memory.bytes[start..start + bytes.len()].copy_from_slice(bytes);
 }

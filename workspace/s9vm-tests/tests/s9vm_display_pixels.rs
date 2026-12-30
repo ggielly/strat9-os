@@ -11,10 +11,10 @@ mod display;
 use alloc::vec;
 use display::{
     copy_pixel_bytes, decode_indexed_pixel, decode_source_pixel,
-    decode_source_pixel_with_palette, hash_bytes, pointer_button_bits,
-    pointer_to_absolute_axis, pressed_insert, pressed_release_all, pressed_remove,
-    scancode_to_linux_key, DisplayModel, HASH_OFFSET, MAX_PIXEL_HEIGHT, MAX_PIXEL_TILES,
-    MAX_PIXEL_WIDTH, PIXEL_TILE,
+    decode_source_pixel_with_palette, hash_bytes, planar_bit, planar_byte_index,
+    planar_color_index, planar_pixel_xrgb, pointer_button_bits, pointer_to_absolute_axis,
+    pressed_insert, pressed_release_all, pressed_remove, scancode_to_linux_key, DisplayModel,
+    HASH_OFFSET, MAX_PIXEL_HEIGHT, MAX_PIXEL_TILES, MAX_PIXEL_WIDTH, PIXEL_TILE,
 };
 use strat9_abi::vmm::{
     VmmDisplayRect, VMM_DISPLAY_FLAG_FULL, VMM_DISPLAY_FORMAT_XRGB8888, VMM_DISPLAY_MODE_PIXELS,
@@ -364,4 +364,43 @@ fn pressed_set_tracks_bounded_and_release_all_drains() {
     let released = pressed_release_all(&mut pressed);
     assert_eq!(released, vec![0x1E, 0x20]);
     assert!(pressed.is_empty());
+}
+
+#[test]
+fn planar_geometry_bit_and_palette_conversion() {
+    assert_eq!(planar_byte_index(640, 0, 0), 0);
+    assert_eq!(planar_byte_index(640, 7, 0), 0);
+    assert_eq!(planar_byte_index(640, 8, 0), 1);
+    assert_eq!(planar_byte_index(640, 0, 1), 80);
+    assert_eq!(planar_byte_index(320, 8, 1), 41);
+    assert_eq!(planar_bit(0), 0x80);
+    assert_eq!(planar_bit(3), 0x10);
+    assert_eq!(planar_bit(7), 0x01);
+    assert_eq!(planar_bit(8), 0x80);
+
+    let bit = planar_bit(0);
+    let plane_bytes = [0x80, 0x00, 0x80, 0x00];
+    assert_eq!(planar_color_index(plane_bytes, bit, 0x0F), 0b0101);
+    assert_eq!(planar_color_index(plane_bytes, bit, 0x05), 0b0101);
+    assert_eq!(planar_color_index(plane_bytes, bit, 0x03), 0b0001);
+    assert_eq!(planar_color_index(plane_bytes, bit, 0x00), 0);
+
+    let mut attribute_palette = [0u8; 16];
+    for (index, entry) in attribute_palette.iter_mut().enumerate() {
+        *entry = index as u8;
+    }
+    attribute_palette[5] = 0x12;
+    let mut palette = [0u8; 768];
+    palette[0x12 * 3] = 0x11;
+    palette[0x12 * 3 + 1] = 0x22;
+    palette[0x12 * 3 + 2] = 0x33;
+    assert_eq!(
+        planar_pixel_xrgb(plane_bytes, bit, 0x0F, &attribute_palette, &palette),
+        0x0011_2233
+    );
+    // Disabled color planes force index 0.
+    assert_eq!(
+        planar_pixel_xrgb(plane_bytes, bit, 0x00, &attribute_palette, &palette),
+        decode_indexed_pixel(0, &palette)
+    );
 }

@@ -29,10 +29,11 @@
 //!
 //! Scope (v1): x86 16/32-bit BIOS guests. Text mode VGA (80x25), VBE
 //! linear-framebuffer pixels (including indexed 8 bpp decoded through the VGA
-//! DAC palette) and VGA mode 13h (320x200x8 linear at `0xA0000`) are
-//! implemented. VGA planar 16-color modes (`< 8 bpp`), write pipelines and
-//! REP operations are out of scope; Windows/UEFI/OVMF guests are out of
-//! scope for v1; Linux virtio-gpu/virtio-input is phase 4.
+//! DAC palette), VGA mode 13h (320x200x8 linear) and planar 16-color VGA
+//! modes (planar helpers below) are implemented; the kernel services the
+//! `A0000-AFFFF` aperture and `REP` string accesses through the VGA model.
+//! Windows/UEFI/OVMF guests are out of scope for v1; Linux
+//! virtio-gpu/virtio-input is phase 4.
 //! The boot/firmware side (phase 0) lives on a separate branch and maps the
 //! fixed LFB window at `vbe::LFB_BASE` before `START`.
 //!
@@ -609,6 +610,42 @@ pub fn decode_indexed_pixel(index: u8, palette: &[u8; 768]) -> u32 {
     (u32::from(palette[base]) << 16)
         | (u32::from(palette[base + 1]) << 8)
         | u32::from(palette[base + 2])
+}
+
+/// Byte offset inside one VGA plane for planar pixel `(x, y)` at `width`.
+pub const fn planar_byte_index(width: u16, x: u32, y: u32) -> usize {
+    (y * ((width as u32 + 7) / 8) + (x >> 3)) as usize
+}
+
+/// Bit mask inside a VGA plane byte for horizontal pixel `x` (MSB leftmost).
+pub const fn planar_bit(x: u32) -> u8 {
+    1 << (7 - (x & 7))
+}
+
+/// Builds the 4-bit planar color index from the four plane bytes at one byte
+/// offset, honouring the attribute controller color-plane enable mask.
+pub fn planar_color_index(plane_bytes: [u8; 4], bit: u8, color_plane_enable: u8) -> u8 {
+    let mut index = 0u8;
+    for plane in 0..4usize {
+        if color_plane_enable & (1 << plane) != 0 && plane_bytes[plane] & bit != 0 {
+            index |= 1 << plane;
+        }
+    }
+    index
+}
+
+/// Converts a planar 16-color pixel through the attribute palette and 6-bit
+/// DAC palette to `0x00RRGGBB` XRGB8888.
+pub fn planar_pixel_xrgb(
+    plane_bytes: [u8; 4],
+    bit: u8,
+    color_plane_enable: u8,
+    attribute_palette: &[u8; 16],
+    palette: &[u8; 768],
+) -> u32 {
+    let index = planar_color_index(plane_bytes, bit, color_plane_enable);
+    let dac_index = attribute_palette[usize::from(index & 0x0F)] & 0x3F;
+    decode_indexed_pixel(dac_index, palette)
 }
 
 /// Decodes one source pixel to `0x00RRGGBB` XRGB8888, using `palette` for the
