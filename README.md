@@ -1,4 +1,5 @@
 # Strat9-OS
+[![Discord](https://img.shields.io/badge/Discord-Join%20Server-5865F2?logo=discord&logoColor=white)](https://discord.gg/89me63F3Y)
 
 Strat9-OS is a modular microkernel operating system written in Rust, built around a strict separation between a small privileged kernel and isolated userspace services. The Ring 0 kernel, **Le_Socle**, owns only the mechanisms that must be trusted: virtual memory and copy-on-write frame management, per-CPU scheduling, interrupt and exception routing, capability enforcement, IPC transport selection and the ELF loader.
 

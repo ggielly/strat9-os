@@ -4,12 +4,14 @@
 
 ## Project stats
 
-- **Total commits:** `1661`
+- **Total commits:** `1663`
 - **Latest tag:** `0.1.0-1660`
 - **Repository:** [git.strat9-os.org](https://git.strat9-os.org/strat9-os/strat9-os)
 
 ## Recent commits (auto-generated)
 
+- 2026-12-30 [`15ccb5ef`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/15ccb5efb2667559f4e91ae7fa3df8355bc7171e) fix(panic): ensure immediate presentation of output in panic handler
+- 2026-12-30 [`86a0c496`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/86a0c49678c05eb6e1d11dab0ca84437506a61f6) docs: update published documentation
 - 2026-12-30 [`4cc04e25`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/4cc04e25d2a539b87d628d0308dc560cf8eb35ff) fix(timer,console): restore 1000 Hz scheduler tick and defer framebuffer presents to console task
 - 2026-12-30 [`3df65425`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3df65425ac5db7790a243656e72eb08c1d19331c) fix(serial): improve UART handling by introducing waiting state for byte transmission
 - 2026-12-30 [`d2c5aed9`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/d2c5aed96c92570b5b98b89b8a823ecf16359130) docs: update published documentation
@@ -58,7 +60,5 @@
 - 2026-12-30 [`ee448d75`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/ee448d752fb2ad2bf0c0f968887591912d473054) feat(s9vm): apply L0 engine fixes for CR0/CR4, CPUID, MSR, time and ports
 - 2026-12-30 [`fe49878a`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/fe49878ab97ac3b5c744a7ef076298d1a1c90df3) fix(s9vm): repair vMotion foundation (M0)
 - 2026-12-30 [`92994e43`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/92994e43973ba9c77c1ab9fbaf6811488b7f0562) feat(s9vm): advertise absolute pointer and send tablet events from canvas
-- 2026-12-30 [`18044065`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/18044065ed409c6de06dc05f205e01344424cfa3) fix(review): keep reused framebuffer buffer and use kthreads after boot
-- 2026-12-30 [`c3b112b7`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/c3b112b7e214d50243aaa54f0981c88e9011081b) feat(s9vm): ship Bochs DISPI/VBE SeaVGABIOS ROM
 
 <!-- AUTO-CHANGELOG:END -->
