@@ -1540,6 +1540,15 @@ impl Virtqueue {
                 memory::allocate_phys_contiguous(token, VIRTQ_PAYLOAD_ORDER)
             })
             .map_err(|_| "Failed to allocate payload buffer")?;
+        if !crate::hardware::module::charge_dma(
+            "virtio_gpu",
+            1usize << (VIRTQ_PAYLOAD_ORDER as usize + 12),
+        ) {
+            crate::sync::with_irqs_disabled(|token| {
+                memory::free_phys_contiguous(token, payload_frame, VIRTQ_PAYLOAD_ORDER);
+            });
+            return Err("Failed to allocate payload buffer");
+        }
 
             let desc_phys = desc_frame.start_address.as_u64();
             let avail_phys = avail_frame.start_address.as_u64();

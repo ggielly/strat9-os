@@ -256,6 +256,21 @@ pub fn release_memory(name: &str, bytes: u64) -> bool {
     .unwrap_or(false)
 }
 
+/// Charge a driver allocation when the named module is registered (no-op for
+/// legacy drivers without module metadata so the boot path is never broken).
+pub fn charge_dma(name: &str, bytes: usize) -> bool {
+    let known = MODULES.lock().iter().any(|m| m.name == name);
+    if known {
+        charge_memory(name, bytes as u64)
+    } else {
+        true
+    }
+}
+
+pub fn release_dma(name: &str, bytes: usize) {
+    let _ = release_memory(name, bytes as u64);
+}
+
 pub fn add_namespace(name: &str, namespace: &'static str, version: u16) -> bool {
     with_record(name, |m| m.namespaces.push((namespace, version))).is_some()
 }

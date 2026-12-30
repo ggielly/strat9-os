@@ -73,6 +73,9 @@ pub fn init() {
 
 /// GPU/video init: VirtIO GPU, AMD GPU, framebuffer.
 pub fn gpu_init() {
+    module::register_builtin("virtio_gpu");
+    module::register_builtin("amdgpu");
+    module::register_builtin("framebuffer");
     virtio::gpu::init();
     amdgpu::init();
     video::framebuffer::init();

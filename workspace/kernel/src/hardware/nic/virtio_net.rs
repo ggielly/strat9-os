@@ -277,6 +277,15 @@ impl VirtioNetDevice {
                 Err(_) => break, // No more memory available
             };
 
+            if !crate::hardware::module::charge_dma(
+                "virtio_net",
+                1usize << (buf_order as usize + 12),
+            ) {
+                crate::sync::with_irqs_disabled(|token| {
+                    memory::free_phys_contiguous(token, buf_frame, buf_order);
+                });
+                break;
+            }
             let buf_addr = buf_frame.start_address.as_u64();
             let virt_addr = crate::memory::phys_to_virt(buf_addr);
             let dev_addr = self.dma.translate(buf_addr, buf_size, DmaProt::READ_WRITE);
@@ -305,6 +314,7 @@ impl VirtioNetDevice {
                     self.dma.release(dev_addr, buf_size);
                     crate::sync::with_irqs_disabled(|token| {
                         memory::free_phys_contiguous(token, buf_frame, buf_order);
+                crate::hardware::module::release_dma("virtio_net", 1usize << (buf_order as usize + 12));
                     });
                     break;
                 }
@@ -346,6 +356,7 @@ impl VirtioNetDevice {
                 self.dma.release(dev_addr, buf_size);
                 crate::sync::with_irqs_disabled(|token| {
                     memory::free_phys_contiguous(token, frame, order);
+                crate::hardware::module::release_dma("virtio_net", 1usize << (order as usize + 12));
                 });
             }
         }
@@ -366,6 +377,7 @@ impl VirtioNetDevice {
             self.dma.release(dev_addr, buf_size);
             crate::sync::with_irqs_disabled(|token| {
                 memory::free_phys_contiguous(token, frame, order);
+                crate::hardware::module::release_dma("virtio_net", 1usize << (order as usize + 12));
             });
         }
     }
@@ -473,6 +485,15 @@ impl NetworkDevice for VirtioNetDevice {
                     memory::allocate_phys_contiguous(token, buf_order)
                 })
                 .map_err(|_| NetError::NotReady)?;
+                if !crate::hardware::module::charge_dma(
+                    "virtio_net",
+                    1usize << (buf_order as usize + 12),
+                ) {
+                    crate::sync::with_irqs_disabled(|token| {
+                        memory::free_phys_contiguous(token, frame, buf_order);
+                    });
+                    return Err(NetError::NotReady);
+                }
                 let phys = frame.start_address.as_u64();
                 let mapped =
                     self.dma
@@ -514,6 +535,7 @@ impl NetworkDevice for VirtioNetDevice {
                     self.dma.release(mapped, self.hdr_size + net::MTU);
                     crate::sync::with_irqs_disabled(|token| {
                         memory::free_phys_contiguous(token, frame, order);
+                crate::hardware::module::release_dma("virtio_net", 1usize << (order as usize + 12));
                     });
                 }
             } else {

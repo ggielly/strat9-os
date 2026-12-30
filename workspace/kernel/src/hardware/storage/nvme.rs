@@ -1248,6 +1248,13 @@ impl NvmeController {
             crate::memory::allocate_phys_contiguous(token, order)
         })
         .map_err(|_| NvmeError::OutOfMemory)?;
+        let charge = 1usize << (order as usize + 12);
+        if !crate::hardware::module::charge_dma("nvme", charge) {
+            crate::sync::with_irqs_disabled(|token| {
+                crate::memory::free_phys_contiguous(token, frame, order);
+            });
+            return Err(NvmeError::OutOfMemory);
+        }
         let phys = frame.start_address.as_u64();
         let virt = crate::memory::phys_to_virt(phys);
         let device = self
@@ -1273,6 +1280,7 @@ impl NvmeController {
             crate::sync::with_irqs_disabled(|token| {
                 crate::memory::free_phys_contiguous(token, frame, order);
             });
+            crate::hardware::module::release_dma("nvme", 1usize << (order as usize + 12));
         }
         result
     }

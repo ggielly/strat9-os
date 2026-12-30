@@ -87,7 +87,13 @@ fn alloc_contiguous_low(order: u8, len: usize) -> Option<PhysFrame> {
         .ok()?;
         let base = frame.start_address.as_u64();
         if base.checked_add(len as u64).map_or(false, |end| end <= 1u64 << 32) {
-            return Some(frame);
+            if crate::hardware::module::charge_dma("rtl8139", len) {
+                return Some(frame);
+            }
+            crate::sync::with_irqs_disabled(|token| {
+                crate::memory::free_phys_contiguous(token, frame, order);
+            });
+            return None;
         }
         crate::sync::with_irqs_disabled(|token| {
             crate::memory::free_phys_contiguous(token, frame, order);

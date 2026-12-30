@@ -628,6 +628,12 @@ impl Framebuffer {
             memory::allocate_phys_contiguous(token, db_order)
         })
         .map_err(|_| "Failed to allocate double buffer")?;
+        if !crate::hardware::module::charge_dma("framebuffer", db_size) {
+            crate::sync::with_irqs_disabled(|token| {
+                memory::free_phys_contiguous(token, db_frame, db_order);
+            });
+            return Err("Failed to allocate double buffer");
+        }
         let db_phys = db_frame.start_address.as_u64();
         let db_virt = phys_to_virt(db_phys) as *mut u8;
         unsafe {
@@ -817,6 +823,12 @@ impl Framebuffer {
                     memory::allocate_phys_contiguous(token, db_order)
                 })
                 .map_err(|_| "out of memory")?;
+            if !crate::hardware::module::charge_dma("framebuffer", db_size) {
+                crate::sync::with_irqs_disabled(|token| {
+                    memory::free_phys_contiguous(token, frame, db_order);
+                });
+                return Err("out of memory");
+            }
                 let virt = phys_to_virt(frame.start_address.as_u64()) as *mut u8;
                 (frame, virt, false)
             };
@@ -837,6 +849,7 @@ impl Framebuffer {
             if !reused {
                 crate::sync::with_irqs_disabled(|token| {
                     memory::free_phys_contiguous(token, db_frame, db_order);
+                    crate::hardware::module::release_dma("framebuffer", db_size);
                 });
             }
             return Err(e);
@@ -854,6 +867,7 @@ impl Framebuffer {
             if !reused {
                 crate::sync::with_irqs_disabled(|token| {
                     memory::free_phys_contiguous(token, db_frame, db_order);
+                    crate::hardware::module::release_dma("framebuffer", db_size);
                 });
             }
             return Err(e);

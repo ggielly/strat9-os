@@ -437,6 +437,12 @@ impl VirtioBlockDevice {
                 memory::allocate_phys_contiguous(token, buf_order)
             })
             .map_err(|_| BlockError::NotReady)?;
+            if !crate::hardware::module::charge_dma("virtio_block", buf_size) {
+                crate::sync::with_irqs_disabled(|token| {
+                    memory::free_phys_contiguous(token, buf_frame, buf_order);
+                });
+                return Err(BlockError::NotReady);
+            }
             let buf_phys = buf_frame.start_address.as_u64();
             let buf_virt = crate::memory::phys_to_virt(buf_phys);
             let buf_device = self.dma.translate(buf_phys, buf_size, DmaProt::READ_WRITE);
@@ -461,6 +467,7 @@ impl VirtioBlockDevice {
             crate::sync::with_irqs_disabled(|token| {
                 memory::free_phys_contiguous(token, frame, order);
             });
+            crate::hardware::module::release_dma("virtio_block", len);
         }
     }
 
