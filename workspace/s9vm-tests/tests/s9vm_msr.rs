@@ -572,3 +572,12 @@ fn switched_shadow_values_round_trip_in_hardware_order() {
     model.set_switched_msrs(replacement);
     assert_eq!(model.switched_msr_values(), replacement);
 }
+
+#[test]
+fn unknown_msr_log_is_limited_to_one_per_msr() {
+    let msr = 0x1F00;
+    assert!(msr::first_unknown_access(msr));
+    assert!(!msr::first_unknown_access(msr));
+    assert!(msr::first_unknown_access(0xC000_1F00));
+    assert!(!msr::first_unknown_access(0xC000_1F00));
+}

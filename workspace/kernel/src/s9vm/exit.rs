@@ -393,3 +393,28 @@ pub const NMI_VECTOR: u8 = 2;
 pub const fn nmi_info() -> u32 {
     ENTRY_INTERRUPT_VALID | ENTRY_INTERRUPT_TYPE_NMI | (NMI_VECTOR as u32)
 }
+
+/// Source of the next pending event, in architectural priority order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InjectionClass {
+    Nmi,
+    ExtInt,
+    Lapic,
+}
+
+/// Selects one event to inject: NMI, then ExtINT, then LAPIC.
+pub const fn select_injection(
+    nmi_pending: bool,
+    extint_ready: bool,
+    lapic_ready: bool,
+) -> Option<InjectionClass> {
+    if nmi_pending {
+        Some(InjectionClass::Nmi)
+    } else if extint_ready {
+        Some(InjectionClass::ExtInt)
+    } else if lapic_ready {
+        Some(InjectionClass::Lapic)
+    } else {
+        None
+    }
+}

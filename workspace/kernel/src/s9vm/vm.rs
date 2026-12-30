@@ -2149,8 +2149,21 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
                 break;
             }
             if world_control & WORLD_PAUSED != 0 {
+                runtime.lock().machine.reset_wall_clock();
                 result = Err(RunError::Paused);
                 break;
+            }
+            if hardware.pdpte_reload_pending() {
+                let cr3 = hardware.guest().cr3;
+                let pdptes = {
+                    let worlds = WORLDS.lock();
+                    worlds
+                        .get(&world_id)
+                        .and_then(|world| world.memory.as_ref())
+                        .map(|memory| load_guest_pdptes(memory, cr3))
+                        .unwrap_or([0; 4])
+                };
+                hardware.set_pdptes(pdptes);
             }
             // An event still waiting for injection would be lost by the next
             // `configure`, so the slice only ends once it has been delivered.
@@ -2167,7 +2180,13 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
                 result = Err(RunError::Hardware(error));
                 break;
             }
-            if registry.pending_nmi && !hardware.event_pending() {
+            let pending = apic.pending_vector();
+            let selected = exit::select_injection(
+                registry.pending_nmi && !hardware.event_pending(),
+                false,
+                pending.is_some(),
+            );
+            if selected == Some(exit::InjectionClass::Nmi) {
                 // SAFETY: the control block is loaded and the guest inactive.
                 if let Err(error) = unsafe { hardware.inject_nmi() } {
                     result = Err(RunError::Hardware(error));
@@ -2175,8 +2194,6 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
                 }
                 registry.pending_nmi = false;
             }
-
-            let pending = apic.pending_vector();
             let mut interruptible = hardware.guest().rflags & RFLAGS_IF != 0;
             let event_pending = hardware.event_pending();
             if interruptible && pending.is_some() && !event_pending {
@@ -2257,12 +2274,10 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
             let tsc_hz = crate::s9vm::tsc::get()
                 .map(|frequency| frequency.hz())
                 .unwrap_or(0);
-            let wall_cycles =
-                runtime_guard
-                    .machine
-                    .advance_wall(exit_tsc, &mut apic, tsc_hz);
-            apic.advance_tsc(wall_cycles, tsc_hz);
-            apic.set_tsc(exit_tsc);
+            apic.advance_wall(exit_tsc, tsc_hz);
+            let _ = runtime_guard
+                .machine
+                .advance_wall(exit_tsc, &mut apic, tsc_hz);
 
             match run_result {
                 Ok(exit) => {
@@ -2393,11 +2408,6 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
                         let handler_cycles = handler_tsc
                             .map(|start| crate::arch::x86_64::rdtsc().saturating_sub(start))
                             .unwrap_or(0);
-                        if matches!(handled, Ok(true)) && hardware.pdpte_reload_pending() {
-                            stats.emulated_exits += 1;
-                            slice_expired = true;
-                            break;
-                        }
                         match handled {
                             Ok(true) => {
                                 if timing_on {
@@ -2526,7 +2536,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
                 resumed_exits = resumed_exits.saturating_add(1);
                 continue;
             }
-            if class == ExitClass::Call {
+            if class == ExitClass::Call || class == ExitClass::MonitorWait {
                 if let Err(error) = unsafe { hardware.inject_invalid_opcode() } {
                     result = Err(RunError::Hardware(error));
                     break;
@@ -2675,6 +2685,7 @@ impl Drop for RunRegistryGuard {
         slot.regs = self.regs;
         slot.pending_nmi |= self.pending_nmi;
         if let Some(hardware) = self.hardware.take() {
+            slot.tsc_offset = hardware.tsc_offset();
             slot.hardware = Some(hardware);
         }
     }
@@ -5089,18 +5100,12 @@ pub fn complete_exit(vcpu_id: u64, value: u64, advance: u64) -> Result<(), VcpuR
             .iter_mut()
             .find(|slot| slot.id == vcpu_id)
             .ok_or(VcpuRegistryError::Unknown)?;
-        match slot.pending_io.take() {
-            Some((true, size)) => {
-                slot.regs.rax = match size {
-                    1 => (slot.regs.rax & !0xFF) | (value & 0xFF),
-                    2 => (slot.regs.rax & !0xFFFF) | (value & 0xFFFF),
-                    4 => value & 0xFFFF_FFFF,
-                    _ => value,
-                };
+        slot.regs.rax = match slot.pending_io.take() {
+            Some((is_in, size)) => {
+                crate::s9vm::guest::apply_io_completion(slot.regs.rax, value, size, is_in)
             }
-            Some((false, _)) => {}
-            None => slot.regs.rax = value,
-        }
+            None => value,
+        };
         slot.regs.rip = slot.regs.rip.wrapping_add(advance);
         if slot.auto_sched.complete_policy() {
             Some(Arc::clone(&slot.run_wait))
@@ -5222,6 +5227,9 @@ pub fn set_vcpu_tsc_offset(vcpu_id: u64, offset: u64) -> bool {
         return false;
     };
     slot.tsc_offset = offset;
+    if let Some(hardware) = slot.hardware.as_mut() {
+        hardware.set_tsc_offset(offset);
+    }
     true
 }
 

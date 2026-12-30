@@ -86,6 +86,7 @@ impl PhysMemory for HhdmMemory {
 /// Guest context backed by a vCPU.
 struct VcpuGuest<'a, V: VcpuOps> {
     vcpu: &'a mut V,
+    profile: crate::s9vm::emulate::MachineProfile,
 }
 
 impl<V: VcpuOps> GuestContext for VcpuGuest<'_, V> {
@@ -153,6 +154,38 @@ impl<V: VcpuOps> GuestContext for VcpuGuest<'_, V> {
     fn host_tsc(&self) -> u64 {
         crate::arch::x86_64::rdtsc()
     }
+
+    fn note_unknown_msr(&mut self, msr: u32) {
+        if crate::s9vm::msr::first_unknown_access(msr) {
+            log::warn!("[s9vm] unmodelled MSR {:#x} rejected with #GP(0)", msr);
+        }
+    }
+
+    fn profile(&self) -> crate::s9vm::emulate::MachineProfile {
+        self.profile
+    }
+
+    fn note_default_port(&mut self, port: u16, write: bool, size: u8) {
+        if crate::s9vm::emulate::first_default_port(port) {
+            log::warn!(
+                "[s9vm] unmodelled port {:#x} {} size {}",
+                port,
+                if write { "write ignored" } else { "reads all ones" },
+                size
+            );
+        }
+    }
+
+    fn note_default_mmio(&mut self, gpa: u64, write: bool, size: u8) {
+        if crate::s9vm::emulate::first_default_mmio(gpa) {
+            log::warn!(
+                "[s9vm] unmodelled MMIO {:#x} {} size {}",
+                gpa,
+                if write { "write ignored" } else { "reads all ones" },
+                size
+            );
+        }
+    }
 }
 
 /// Host wall-clock time, when the host RTC driver can provide it.
@@ -183,6 +216,7 @@ pub struct Machine {
     hpet_scaler: TickScaler,
     rtc_scaler: TickScaler,
     last_tsc: u64,
+    profile: crate::s9vm::emulate::MachineProfile,
 }
 
 fn host_invariant_tsc() -> bool {
@@ -235,6 +269,15 @@ impl Machine {
             cpuid.enable_xsave_avx(size, host.features.contains(CpuFeatures::AVX2));
         }
         cpuid.invariant_tsc = host_invariant_tsc();
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: CPUID is available on every x86_64 CPU.
+            let host_leaf1 = unsafe { core::arch::x86_64::__cpuid(1) };
+            cpuid.intersect_host_leaf1(host_leaf1.ecx, host_leaf1.edx);
+            if host_leaf1.edx & crate::s9vm::cpuid::leaf1_edx::VME != 0 {
+                cpuid.leaf1_edx |= crate::s9vm::cpuid::leaf1_edx::VME;
+            }
+        }
         Self {
             devices,
             memory: HhdmMemory,
@@ -243,7 +286,16 @@ impl Machine {
             hpet_scaler: TickScaler::default(),
             rtc_scaler: TickScaler::default(),
             last_tsc: 0,
+            profile: crate::s9vm::emulate::MachineProfile::Direct,
         }
+    }
+
+    pub fn profile(&self) -> crate::s9vm::emulate::MachineProfile {
+        self.profile
+    }
+
+    pub fn set_profile(&mut self, profile: crate::s9vm::emulate::MachineProfile) {
+        self.profile = profile;
     }
 
     /// Current guest CPU description.
@@ -302,6 +354,11 @@ impl Machine {
     /// count is used, the documented degradation of the timer model.
     /// Advances the wall clock to `now_tsc`, including host time spent
     /// outside the guest.
+    /// Clears the wall mark so the pause interval is not replayed.
+    pub fn reset_wall_clock(&mut self) {
+        self.last_tsc = 0;
+    }
+
     pub fn advance_wall(&mut self, now_tsc: u64, apic: &mut LocalApic, tsc_hz: u64) -> u64 {
         let delta = if self.last_tsc == 0 {
             0
@@ -469,7 +526,10 @@ impl Machine {
             vcpu.guest().cr3,
             vcpu.paging_enabled(),
         );
-        let mut guest = VcpuGuest { vcpu };
+        let mut guest = VcpuGuest {
+            vcpu,
+            profile: self.profile,
+        };
         emulate::handle_exit_with_length(
             devices,
             apic,
@@ -499,7 +559,10 @@ impl Machine {
             apic_id: vcpu.guest_apic_id(),
             cr4: vcpu.guest().cr4,
         };
-        let mut guest = VcpuGuest { vcpu };
+        let mut guest = VcpuGuest {
+            vcpu,
+            profile: self.profile,
+        };
         let leaf = guest.gpr(0) as u32;
         let subleaf = guest.gpr(1) as u32;
         let result = self.cpuid.leaf_with_context(leaf, subleaf, &context);

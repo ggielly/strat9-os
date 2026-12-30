@@ -60,6 +60,25 @@
 //! model total and lets the policy layer decide whether a malformed guest
 //! deserves a #GP, a diagnostic, or termination.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
+const LOGGED_WORDS: usize = 256;
+static UNKNOWN_LOGGED: [AtomicU64; LOGGED_WORDS] = [const { AtomicU64::new(0) }; LOGGED_WORDS];
+
+/// Returns true the first time an unknown MSR is seen (bitmap-indexed).
+pub fn first_unknown_access(msr: u32) -> bool {
+    let index = if msr < 0x2000 {
+        msr
+    } else if (0xC000_0000..0xC000_2000).contains(&msr) {
+        0x2000 + (msr - 0xC000_0000)
+    } else {
+        return false;
+    };
+    let word = (index / 64) as usize;
+    let bit = 1u64 << (index % 64);
+    UNKNOWN_LOGGED[word].fetch_or(bit, Ordering::Relaxed) & bit == 0
+}
+
 /// `IA32_TSC`.
 pub const IA32_TSC: u32 = 0x10;
 /// `IA32_PLATFORM_ID`.

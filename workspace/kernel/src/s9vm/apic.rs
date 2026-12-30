@@ -270,6 +270,8 @@ pub struct LocalApic {
     tsc_deadline_armed: bool,
     /// Last outbound ICR write waiting for delivery to other vCPUs.
     pending_ipi: Option<(u32, u32)>,
+    /// Host TSC at the previous wall-clock advance of this LAPIC.
+    last_wall_tsc: u64,
 }
 
 impl LocalApic {
@@ -298,6 +300,7 @@ impl LocalApic {
             tsc_deadline: 0,
             tsc_deadline_armed: false,
             pending_ipi: None,
+            last_wall_tsc: 0,
         }
     }
 
@@ -354,6 +357,7 @@ impl LocalApic {
             tsc_deadline: snapshot.tsc_deadline,
             tsc_deadline_armed: snapshot.tsc_deadline_armed,
             pending_ipi: snapshot.pending_ipi,
+            last_wall_tsc: 0,
         }
     }
 
@@ -597,6 +601,20 @@ impl LocalApic {
     pub fn set_apic_bus_hz(&mut self, bus_hz: u64) {
         self.apic_bus_hz = bus_hz;
         self.tsc_fraction = 0;
+    }
+
+    /// Advances the LAPIC to host TSC `now_tsc` using its own last mark.
+    pub fn advance_wall(&mut self, now_tsc: u64, tsc_hz: u64) {
+        let delta = if self.last_wall_tsc == 0 {
+            0
+        } else {
+            now_tsc.wrapping_sub(self.last_wall_tsc)
+        };
+        self.last_wall_tsc = now_tsc;
+        if delta != 0 {
+            self.advance_tsc(delta, tsc_hz);
+        }
+        self.set_tsc(now_tsc);
     }
 
     /// Advances the model by host TSC `cycles`, converting to APIC ticks.

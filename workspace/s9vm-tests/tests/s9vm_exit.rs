@@ -133,3 +133,12 @@ fn encodes_external_interrupt_injection_field() {
     assert!(!entry_event_pending(0));
     assert!(!entry_event_pending(0x40));
 }
+
+#[test]
+fn injection_priority_is_nmi_then_extint_then_lapic() {
+    use exit::{select_injection, InjectionClass};
+    assert_eq!(select_injection(false, false, false), None);
+    assert_eq!(select_injection(true, true, true), Some(InjectionClass::Nmi));
+    assert_eq!(select_injection(false, true, true), Some(InjectionClass::ExtInt));
+    assert_eq!(select_injection(false, false, true), Some(InjectionClass::Lapic));
+}

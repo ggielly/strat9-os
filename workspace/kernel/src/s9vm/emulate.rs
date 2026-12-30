@@ -47,6 +47,7 @@
 //! supplies `PhysMemory` and `GuestContext` (see `machine.rs`).
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
     apic::{reg as apic_reg, x2apic, LocalApic, TSC_DEADLINE_MSR},
@@ -375,6 +376,33 @@ const fn index(address: u64, shift: u32) -> u64 {
     (address >> shift) & 0x1FF
 }
 
+static DEFAULT_PORTS: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+static DEFAULT_MMIO: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
+/// First time an unmodelled port is reported, limited to one log per port.
+pub fn first_default_port(port: u16) -> bool {
+    let word = (port >> 6) as usize;
+    let bit = 1u64 << (port & 63);
+    DEFAULT_PORTS[word].fetch_or(bit, Ordering::Relaxed) & bit == 0
+}
+
+/// First time an unmodelled MMIO page is reported.
+pub fn first_default_mmio(gpa: u64) -> bool {
+    let page = ((gpa >> 12) & 0xFFF) as usize;
+    let word = page >> 6;
+    let bit = 1u64 << (page & 63);
+    DEFAULT_MMIO[word].fetch_or(bit, Ordering::Relaxed) & bit == 0
+}
+
+/// Machine profile selecting the default device policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachineProfile {
+    /// Historical ELF guests: unknown exits go to policy.
+    Direct,
+    /// PC profile: unknown ports/MMIO read all ones, writes ignored.
+    Pc,
+}
+
 /// The vCPU facts the replay needs.
 ///
 /// Register indices follow the x86 encoding order: `0` = RAX, `1` = RCX,
@@ -437,6 +465,16 @@ pub trait GuestContext {
     fn host_tsc(&self) -> u64 {
         0
     }
+    /// Reports an unknown or rejected MSR access.
+    fn note_unknown_msr(&mut self, _msr: u32) {}
+    /// Active machine profile.
+    fn profile(&self) -> MachineProfile {
+        MachineProfile::Direct
+    }
+    /// Reports a read/write of an unmodelled port.
+    fn note_default_port(&mut self, _port: u16, _write: bool, _size: u8) {}
+    /// Reports a read/write of an unmodelled MMIO address.
+    fn note_default_mmio(&mut self, _gpa: u64, _write: bool, _size: u8) {}
 }
 
 /// A window on guest memory.
@@ -1412,9 +1450,7 @@ fn handle_port_exit(
             }
         }
     }
-    if !Devices::handles_port(port) {
-        return Ok(false);
-    }
+    let handled_port = Devices::handles_port(port);
     let size = ((qualification & 0x7) + 1) as u8;
     if !matches!(size, 1 | 2 | 4) {
         return Ok(false);
@@ -1429,7 +1465,21 @@ fn handle_port_exit(
         if access.port != port || access.size != size || access.write == is_in {
             return Ok(false);
         }
-        if !serve_port(devices, apic, view, guest, &access) {
+        if handled_port {
+            if !serve_port(devices, apic, view, guest, &access) {
+                return Ok(false);
+            }
+        } else if guest.profile() == MachineProfile::Pc {
+            if !access.write {
+                write_register(
+                    guest,
+                    access.register,
+                    access.size,
+                    width_mask(u64::from(size)),
+                );
+            }
+            guest.note_default_port(port, access.write, size);
+        } else {
             return Ok(false);
         }
         guest.set_rip(access.next_rip);
@@ -1444,6 +1494,17 @@ fn handle_port_exit(
         register: 0,
         next_rip: guest.rip().wrapping_add(u64::from(instruction_length)),
     };
+    if !handled_port {
+        if guest.profile() != MachineProfile::Pc {
+            return Ok(false);
+        }
+        if !access.write {
+            write_register(guest, 0, size, width_mask(u64::from(size)));
+        }
+        guest.note_default_port(port, access.write, size);
+        guest.set_rip(access.next_rip);
+        return Ok(true);
+    }
     if !serve_port(devices, apic, view, guest, &access) {
         return Ok(false);
     }
@@ -1468,7 +1529,8 @@ fn handle_string_port(
     repeated: bool,
     instruction_length: u32,
 ) -> Result<bool, EmuError> {
-    if !Devices::handles_port(port) {
+    let handled_port = Devices::handles_port(port);
+    if !handled_port && guest.profile() != MachineProfile::Pc {
         return Ok(false);
     }
     let size = ((qualification & 0x7) + 1) as u8;
@@ -1476,6 +1538,9 @@ fn handle_string_port(
         return Ok(false);
     }
     let is_in = (qualification >> 3) & 0x1 != 0;
+    if !handled_port {
+        guest.note_default_port(port, !is_in, size);
+    }
     let mut remaining = if repeated { guest.gpr(1) } else { 1 };
     if remaining > MAX_STRING_IO_ELEMENTS {
         return Ok(false);
@@ -1525,7 +1590,9 @@ fn handle_string_port(
         let address = base.wrapping_add(index);
         if is_in {
             let value;
-            if port == fwcfg::DATA_PORT {
+            if !handled_port {
+                value = width_mask(u64::from(size));
+            } else if port == fwcfg::DATA_PORT {
                 if size != 1 {
                     restore_string_state(guest, is_in, index, remaining, repeated);
                     return Ok(false);
@@ -1586,7 +1653,7 @@ fn handle_string_port(
                 register: 0,
                 next_rip: guest.rip(),
             };
-            let served = serve_port(devices, apic, view, guest, &access);
+            let served = !handled_port || serve_port(devices, apic, view, guest, &access);
             guest.set_gpr(0, previous);
             if !served {
                 restore_string_state(guest, is_in, index, remaining, repeated);
@@ -2060,6 +2127,7 @@ fn handle_msr_exit(
                 return Ok(false);
             };
             if model.write(msr, value).is_err() {
+                guest.note_unknown_msr(msr);
                 if !guest.inject_general_protection() {
                     return Ok(false);
                 }
@@ -2078,6 +2146,7 @@ fn handle_msr_exit(
                     }
                     Ok(value) => value,
                     Err(_) => {
+                        guest.note_unknown_msr(msr);
                         if !guest.inject_general_protection() {
                             return Ok(false);
                         }
@@ -2133,6 +2202,21 @@ fn handle_msr_exit(
 /// The device pages are intentionally *not* mapped in the second-level tables:
 /// the violation is what makes the access visible, and the replay below
 /// services it from the device model.
+fn handle_default_mmio(
+    guest: &mut dyn GuestContext,
+    access: &MemoryAccess,
+    gpa: u64,
+) -> bool {
+    if access.write {
+        guest.note_default_mmio(gpa, true, access.size);
+    } else {
+        guest.note_default_mmio(gpa, false, access.size);
+        write_extended_register(guest, access, width_mask(u64::from(access.size)));
+    }
+    guest.set_rip(access.next_rip);
+    true
+}
+
 fn handle_mmio_exit(
     devices: &mut Devices,
     apic: &mut LocalApic,
@@ -2170,6 +2254,9 @@ fn handle_mmio_exit(
         // A PCI function BAR is not a fixed device page: resolve the translated
         // guest-physical address through the bridge's live placement map.
         if !serve_pci_mmio(devices, apic, view, guest, &access, gpa) {
+            if guest.profile() == MachineProfile::Pc {
+                return Ok(handle_default_mmio(guest, &access, gpa));
+            }
             return Ok(false);
         }
         guest.set_rip(access.next_rip);

@@ -598,3 +598,16 @@ fn invariant_tsc_and_frequency_leaves_need_the_invariant_flag() {
     assert_eq!(policy.leaf(LEAF_TSC_RATIO, 0), [5, 12, 1_000_000_000, 0]);
     assert_eq!(policy.leaf(LEAF_BASE_FREQUENCY, 0), [2400, 0, 0, 0]);
 }
+#[test]
+fn host_intersection_and_vendor_override() {
+    let mut policy = CpuidPolicy::new();
+    let vendor = *b"GenuineIntel";
+    policy.set_vendor(vendor);
+    let zero = policy.leaf(0, 0);
+    assert_eq!(&zero[1].to_le_bytes(), b"Genu");
+    assert_eq!(&zero[3].to_le_bytes(), b"ineI");
+    assert_eq!(&zero[2].to_le_bytes(), b"ntel");
+    policy.intersect_host_leaf1(0, 0);
+    assert_eq!(policy.leaf(1, 0)[2], 0);
+    assert_eq!(policy.leaf(1, 0)[3], 0);
+}

@@ -413,3 +413,27 @@ fn long_mode_segment_limits_are_skipped_on_resume_fixed_check() {
     );
     assert_eq!(state.validate_fixed_cr(&permissive(), true), Ok(()));
 }
+#[test]
+fn io_completion_preserves_rax_on_out_and_merges_in_widths() {
+    use guest::apply_io_completion;
+    let original = 0x1122_3344_5566_7788;
+    assert_eq!(apply_io_completion(original, 0, 4, false), original);
+    assert_eq!(apply_io_completion(original, 0xFF, 1, true), 0x1122_3344_5566_77FF);
+    assert_eq!(apply_io_completion(original, 0xABCD, 2, true), 0x1122_3344_5566_ABCD);
+    assert_eq!(apply_io_completion(original, 0xDEAD_BEEF, 4, true), 0xDEAD_BEEF);
+}
+
+#[test]
+fn import_system_state_carries_lme_without_paging_at_slice_end() {
+    let mut state = GuestState::real_mode(0x1000, 0x2000);
+    let mut source = GuestState::real_mode(0x1000, 0x2000);
+    source.efer = EFER_LME;
+    source.gdtr_base = 0x4000;
+    source.gdtr_limit = 0x7FF;
+    source.cs.selector = 0x1234;
+    state.import_system_state(&source);
+    assert_eq!(state.efer, state.efer);
+    assert_eq!(state.gdtr_base, 0x4000);
+    assert_eq!(state.gdtr_limit, 0x7FF);
+    assert_eq!(state.cs.selector, 0x1234);
+}

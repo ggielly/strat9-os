@@ -436,6 +436,8 @@ pub struct CpuidPolicy {
     pub xstate_size: u32,
     /// Publish the invariant-TSC bit and leaves `0x15`/`0x16`.
     pub invariant_tsc: bool,
+    /// Vendor string reported by `CPUID.0`.
+    pub vendor: [u8; VENDOR_LEN],
 }
 
 impl CpuidPolicy {
@@ -463,7 +465,19 @@ impl CpuidPolicy {
             leaf7_ebx: 0,
             xstate_size: 0,
             invariant_tsc: true,
+            vendor: VENDOR,
         }
+    }
+
+    /// Restricts leaf 1 to features the host actually supports.
+    pub fn intersect_host_leaf1(&mut self, host_ecx: u32, host_edx: u32) {
+        self.leaf1_ecx &= host_ecx;
+        self.leaf1_edx &= host_edx;
+    }
+
+    /// Overrides the vendor string (host vendor for the PC profile).
+    pub fn set_vendor(&mut self, vendor: [u8; VENDOR_LEN]) {
+        self.vendor = vendor;
     }
 
     /// Enables the XSAVE/AVX guest profile when the host supports it.
@@ -663,10 +677,10 @@ impl CpuidPolicy {
         while index < 3 {
             let offset = index * 4;
             words[index] = u32::from_le_bytes([
-                VENDOR[offset],
-                VENDOR[offset + 1],
-                VENDOR[offset + 2],
-                VENDOR[offset + 3],
+                self.vendor[offset],
+                self.vendor[offset + 1],
+                self.vendor[offset + 2],
+                self.vendor[offset + 3],
             ]);
             index += 1;
         }

@@ -162,6 +162,10 @@ struct TestGuest {
     inject_supported: bool,
     injected_gp: bool,
     host_tsc: u64,
+    profile: emulate::MachineProfile,
+    default_ports: u32,
+    default_mmios: u32,
+    unknown_msrs: u32,
 }
 
 impl TestGuest {
@@ -175,6 +179,10 @@ impl TestGuest {
             inject_supported: false,
             injected_gp: false,
             host_tsc: 0,
+            profile: emulate::MachineProfile::Direct,
+            default_ports: 0,
+            default_mmios: 0,
+            unknown_msrs: 0,
         }
     }
 }
@@ -218,6 +226,22 @@ impl GuestContext for TestGuest {
 
     fn host_tsc(&self) -> u64 {
         self.host_tsc
+    }
+
+    fn profile(&self) -> emulate::MachineProfile {
+        self.profile
+    }
+
+    fn note_default_port(&mut self, _port: u16, _write: bool, _size: u8) {
+        self.default_ports += 1;
+    }
+
+    fn note_default_mmio(&mut self, _gpa: u64, _write: bool, _size: u8) {
+        self.default_mmios += 1;
+    }
+
+    fn note_unknown_msr(&mut self, _msr: u32) {
+        self.unknown_msrs += 1;
     }
 }
 
@@ -3251,6 +3275,7 @@ fn unknown_msr_injects_general_protection_and_does_not_advance_rip() {
     )
     .expect("msr replay"));
     assert!(guest.injected_gp);
+    assert_eq!(guest.unknown_msrs, 1);
     assert_eq!(guest.rip, rip);
 }
 
@@ -3305,4 +3330,84 @@ fn wide_out_to_vga_crtc_is_split_into_byte_ports() {
     .expect("wide VGA out"));
     assert_eq!(guest.regs[0], 0x1234);
     assert_eq!(guest.rip, rip + 2);
+}
+#[test]
+fn pc_profile_unknown_port_reads_all_ones_and_write_is_ignored() {
+    let mut memory = machine();
+    let rip = load_code(&mut memory, &[0xED]);
+    let mut guest = TestGuest::new(rip);
+    guest.profile = emulate::MachineProfile::Pc;
+    guest.regs[0] = 0x1122_3344_5566_7788;
+    guest.regs[2] = 0x300;
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(0);
+    assert!(replay_port_sized(
+        &mut memory, &mut guest, &mut devices, &mut apic, 0x300, true, 4
+    ));
+    assert_eq!(guest.regs[0], 0xFFFF_FFFF);
+    assert_eq!(guest.rip, rip + 1);
+    assert_eq!(guest.default_ports, 1);
+
+    let rip = load_code(&mut memory, &[0xEF]);
+    guest.rip = rip;
+    guest.regs[0] = 0x1234_5678;
+    guest.regs[2] = 0x301;
+    assert!(replay_port_sized(
+        &mut memory, &mut guest, &mut devices, &mut apic, 0x301, false, 4
+    ));
+    assert_eq!(guest.regs[0], 0x1234_5678);
+    assert_eq!(guest.rip, rip + 1);
+    assert_eq!(guest.default_ports, 2);
+}
+
+#[test]
+fn pc_profile_unknown_ins_string_reads_all_ones() {
+    let mut memory = machine();
+    let rip = load_code(&mut memory, &[0xF3, 0x6C]);
+    let mut guest = TestGuest::new(rip);
+    guest.profile = emulate::MachineProfile::Pc;
+    guest.regs[1] = 3;
+    guest.regs[7] = DATA_PAGE;
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(0);
+    let qualification = (0x302u64 << 16) | 0x8 | 0x10 | 0x20;
+    let mut view = view(&mut memory, &guest);
+    assert!(handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut view,
+        &mut guest,
+        ExitClass::IoPort,
+        qualification,
+        0,
+    )
+    .expect("default string port"));
+    assert_eq!(guest.regs[1], 0);
+    assert_eq!(guest.regs[7], DATA_PAGE + 3);
+    assert_eq!(guest.default_ports, 1);
+}
+
+#[test]
+fn pc_profile_unknown_mmio_reads_all_ones() {
+    let mut memory = machine();
+    // mov eax, [0x9000]: 8B 04 25 00 90 00 00
+    let rip = load_code(&mut memory, &[0x8B, 0x04, 0x25, 0x00, 0x90, 0x00, 0x00]);
+    let mut guest = TestGuest::new(rip);
+    guest.profile = emulate::MachineProfile::Pc;
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(0);
+    let mut view = view(&mut memory, &guest);
+    assert!(handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut view,
+        &mut guest,
+        ExitClass::EptViolation,
+        0b001,
+        0x9000,
+    )
+    .expect("default mmio"));
+    assert_eq!(guest.regs[0], 0xFFFF_FFFF);
+    assert_eq!(guest.rip, rip + 7);
+    assert_eq!(guest.default_mmios, 1);
 }

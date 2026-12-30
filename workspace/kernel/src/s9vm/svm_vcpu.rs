@@ -357,6 +357,10 @@ impl SvmVcpu {
         self.tsc_offset = offset;
     }
 
+    pub fn tsc_offset(&self) -> u64 {
+        self.tsc_offset
+    }
+
     pub fn configure(&mut self, guest: &GuestState) {
         svm_state::load_guest_state(self.vmcb_mut(), guest);
         self.regs = GuestGprs {
@@ -454,6 +458,8 @@ impl SvmVcpu {
         );
         let (sysenter_cs, sysenter_esp, sysenter_eip) = self.msr.sysenter();
         let targets = self.msr.syscall_targets();
+        let tsc_offset = self.msr.tsc_offset();
+        self.tsc_offset = tsc_offset;
         self.guest.efer = efer;
         self.guest.pat = pat;
         self.guest.fs.base = fs_base;
@@ -462,6 +468,7 @@ impl SvmVcpu {
         self.guest.sysenter_esp = sysenter_esp;
         self.guest.sysenter_eip = sysenter_eip;
         let vmcb = self.vmcb_mut();
+        vmcb.write64(ctl::TSC_OFFSET, tsc_offset);
         vmcb.write64(save::EFER, efer | svm_caps::EFER_SVME);
         vmcb.write64(save::G_PAT, pat);
         vmcb.write64(save::FS + 8, fs_base);

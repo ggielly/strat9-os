@@ -833,6 +833,154 @@ fn run_guest(
     }
 }
 
+fn run_cr_transition(caps: &HwCaps) -> Result<(), SelftestError> {
+    let gdt = alloc_frame()?;
+    let pml4 = alloc_frame()?;
+    let pdpt = alloc_frame()?;
+    let pd = alloc_frame()?;
+    let code = alloc_frame()?;
+    let stack = alloc_frame()?;
+    let target = alloc_frame()?;
+    let gdtr = alloc_frame()?;
+
+    write_u64(&gdt, 0, 0);
+    write_u64(&gdt, 8, 0x00AF_9A00_0000_FFFF);
+    write_u64(&gdt, 16, 0x00CF_9200_0000_FFFF);
+    write_bytes(&gdtr, &[0x17, 0x00, 0x00, 0x10, 0x00, 0x00]);
+
+    write_u64(&pml4, 0, 0x3000 | 0x3);
+    write_u64(&pdpt, 0, 0x4000 | 0x3);
+    write_u64(&pd, 0, 0x83);
+
+    write_bytes(
+        &code,
+        &[
+            0x66, 0x0F, 0x01, 0x16, 0x00, 0x11,
+            0x66, 0xB8, 0x00, 0x20, 0x00, 0x00,
+            0x0F, 0x22, 0xD8,
+            0x66, 0xB8, 0x20, 0x00, 0x00, 0x00,
+            0x0F, 0x22, 0xE0,
+            0x66, 0x31, 0xC0, 0x0F, 0xA2,
+            0x66, 0xB9, 0x80, 0x00, 0x00, 0xC0,
+            0x66, 0xB8, 0x00, 0x01, 0x00, 0x00,
+            0x66, 0x31, 0xD2,
+            0x0F, 0x30,
+            0x66, 0x31, 0xC0, 0x0F, 0xA2,
+            0x0F, 0x20, 0xC0,
+            0x66, 0x0D, 0x01, 0x00, 0x00, 0x80,
+            0x0F, 0x22, 0xC0,
+            0x66, 0xEA, 0x00, 0x80, 0x00, 0x00, 0x08, 0x00,
+        ],
+    );
+    write_bytes(&target, &[0xB0, b'T', 0xE6, 0xE9, 0xF4]);
+
+    let mut second_level = SecondLevelMemory::new().map_err(|_| SelftestError::Mmu)?;
+    let pages = [
+        (0x1000u64, &gdt),
+        (0x1100, &gdtr),
+        (0x2000, &pml4),
+        (0x3000, &pdpt),
+        (0x4000, &pd),
+        (0x5000, &code),
+        (0x6000, &stack),
+        (0x8000, &target),
+    ];
+    for (gpa, frame) in pages {
+        second_level
+            .map_4k(
+                gpa,
+                frame.start_address.as_u64(),
+                crate::s9vm::mmu::Perms::read_write_execute(),
+            )
+            .map_err(|_| SelftestError::Mmu)?
+    }
+    let pointer = second_level.pointer(caps);
+    let guest = GuestState::real_mode(0x5000, 0x6FF0);
+    let mut vcpu = Vcpu::new(caps, pointer)?;
+    let fixed = crate::s9vm::guest::FixedBits {
+        cr0_fixed0: caps.cr0_fixed0,
+        cr0_fixed1: caps.cr0_fixed1,
+        cr4_fixed0: caps.cr4_fixed0,
+        cr4_fixed1: caps.cr4_fixed1,
+    };
+    guest
+        .validate(&fixed, caps.unrestricted_guest)
+        .map_err(|_| SelftestError::BadExit("cr transition guest state"))?;
+    // SAFETY: VT-x active, interrupts disabled, block owned by this vCPU.
+    unsafe {
+        vcpu.load()?;
+        vcpu.configure_host()?;
+        vcpu.configure(caps, &guest)?;
+    }
+    let mut machine = Machine::new();
+    let mut apic = LocalApic::new(0);
+    let mut seen = false;
+    for _ in 0..64 {
+        // SAFETY: block loaded; interrupts disabled by the selftest caller.
+        let exit = match unsafe { vcpu.run() } {
+            Ok(exit) => exit,
+            Err(error) => {
+                // SAFETY: block still loaded.
+                unsafe {
+                    log::warn!("[s9vm] crtrans: {}", vcpu.guest_diagnostics());
+                }
+                return Err(SelftestError::from(error));
+            }
+        };
+        let class = exit.class();
+        if class == ExitClass::ControlRegister {
+            // SAFETY: block loaded, guest inactive.
+            if unsafe { vcpu.handle_cr_exit(exit.qualification, exit.instruction_length) }? {
+                continue;
+            }
+        }
+        if matches!(class, ExitClass::Msr | ExitClass::Cpuid | ExitClass::EptViolation) {
+            // SAFETY: block loaded, guest inactive.
+            if matches!(
+                unsafe { machine.handle(&mut vcpu, &mut apic, &exit) },
+                Ok(true)
+            ) {
+                if class == ExitClass::Msr {
+                    // SAFETY: block loaded, guest inactive.
+                    unsafe { vcpu.sync_msr_state()? };
+                }
+                continue;
+            }
+        }
+        if class == ExitClass::IoPort && ((exit.qualification >> 16) & 0xFFFF) as u16 == 0xE9 {
+            let byte = (vcpu.guest().rax & 0xFF) as u8;
+            // SAFETY: block loaded, guest inactive.
+            unsafe { vcpu.advance_rip(u64::from(exit.instruction_length))? };
+            if byte == b'T' {
+                seen = true;
+            }
+            continue;
+        }
+        if class == ExitClass::Halt && seen {
+            break;
+        }
+        // SAFETY: block loaded.
+        unsafe {
+            log::warn!(
+                "[s9vm] crtrans unexpected exit {:#x}: {}",
+                exit.raw_reason,
+                vcpu.guest_diagnostics()
+            );
+        }
+        return Err(SelftestError::BadExit("cr transition failed"));
+    }
+    // SAFETY: vCPU inactive.
+    unsafe {
+        let _ = vcpu.clear();
+    }
+    if seen {
+        log::info!("[s9vm] crtrans PASS: real -> long transition");
+        Ok(())
+    } else {
+        Err(SelftestError::BadExit("cr transition marker missing"))
+    }
+}
+
 /// Runs the smoke test. Returns the report of the first variant that entered.
 pub fn run(caps: &HwCaps) -> Result<SelftestReport, SelftestError> {
     if !caps.can_run() {
@@ -929,6 +1077,7 @@ pub fn run(caps: &HwCaps) -> Result<SelftestReport, SelftestError> {
     let guest = GuestState::long_mode_64(ENTRY_POINT, STACK_TOP, GPA_PML4);
     match run_guest(caps, pointer, &guest) {
         Ok(mut report) => {
+            run_cr_transition(caps)?;
             report.variant = "canonical";
             log::info!("[s9vm] guest entered (canonical 64-bit flat state)");
             Ok(report)

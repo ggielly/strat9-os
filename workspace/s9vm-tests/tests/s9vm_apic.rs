@@ -579,3 +579,18 @@ fn highest_priority_pending_vector_wins() {
     apic.eoi();
     assert_eq!(apic.pending_vector(), Some(0x31));
 }
+
+#[test]
+fn advance_wall_uses_each_lapic_own_mark() {
+    let mut a = LocalApic::new(0);
+    let mut b = LocalApic::new(1);
+    a.advance_wall(1_000, 1_000_000_000);
+    b.advance_wall(1_000, 1_000_000_000);
+    program_timer(&mut a, 0, 0x72, false, 1_000_000);
+    program_timer(&mut b, 0, 0x73, false, 1_000_000);
+    a.advance_wall(1_000_000_000 + 1_000, 1_000_000_000);
+    assert_eq!(a.pending_vector(), Some(0x72));
+    assert_eq!(b.pending_vector(), None);
+    b.advance_wall(1_005_000_000, 1_000_000_000);
+    assert_eq!(b.pending_vector(), Some(0x73));
+}

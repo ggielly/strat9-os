@@ -737,6 +737,19 @@ impl GuestState {
     }
 }
 
+/// Applies a completed port-I/O value to the guest accumulator.
+pub const fn apply_io_completion(rax: u64, value: u64, size: u8, is_in: bool) -> u64 {
+    if !is_in {
+        return rax;
+    }
+    match size {
+        1 => (rax & !0xFF) | (value & 0xFF),
+        2 => (rax & !0xFFFF) | (value & 0xFFFF),
+        4 => value & 0xFFFF_FFFF,
+        _ => value,
+    }
+}
+
 /// Fixed CR0/CR4 masks, extracted from the capability MSRs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FixedBits {

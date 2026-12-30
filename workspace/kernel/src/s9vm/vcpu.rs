@@ -741,13 +741,38 @@ impl Vcpu {
         qualification: u64,
         instruction_length: u32,
     ) -> Result<bool, VcpuError> {
-        use crate::s9vm::guest::{
-            CR0_NE, CR0_PG, CR4_PAE, CR4_VMXE, EFER_LMA, EFER_LME,
-        };
+        use crate::s9vm::guest::{CR0_NE, CR0_PG, CR4_PAE, CR4_VMXE};
         let reg = ((qualification >> 8) & 0xF) as u8;
         let access = ((qualification >> 4) & 0x3) as u8;
         let cr = (qualification & 0xF) as u8;
-        if access != 0 || !matches!(cr, 0 | 4) {
+        if !matches!(cr, 0 | 4) {
+            return Ok(false);
+        }
+        if access == 1 {
+            let value = if cr == 4 { self.guest.cr4 } else { self.guest.cr0 };
+            self.set_guest_gpr(reg, value);
+            // SAFETY: loaded block, guest inactive.
+            unsafe { self.advance_rip(u64::from(instruction_length))? };
+            return Ok(true);
+        }
+        if access == 2 {
+            let value = self.guest.cr0 & !(1 << 3);
+            self.guest.cr0 = value;
+            // SAFETY: loaded block.
+            unsafe {
+                self.control.write_natural(field::GUEST_CR0, value | CR0_NE)?;
+                self.control.write_u32(field::CR0_READ_SHADOW, value as u32)?;
+                self.advance_rip(u64::from(instruction_length))?;
+            }
+            return Ok(true);
+        }
+        if access == 3 {
+            let value = (self.guest.cr0 & !0xF) | (self.guest_gpr(reg) & 0xF);
+            // SAFETY: loaded block.
+            unsafe { self.write_guest_cr0(value, instruction_length)? };
+            return Ok(true);
+        }
+        if access != 0 {
             return Ok(false);
         }
         let value = self.guest_gpr(reg) & 0xFFFF_FFFF;
@@ -771,6 +796,17 @@ impl Vcpu {
             }
             return Ok(true);
         }
+        // SAFETY: loaded block.
+        unsafe { self.write_guest_cr0(value, instruction_length)? };
+        Ok(true)
+    }
+
+    unsafe fn write_guest_cr0(
+        &mut self,
+        value: u64,
+        instruction_length: u32,
+    ) -> Result<(), VcpuError> {
+        use crate::s9vm::guest::{CR0_NE, CR0_PG, CR4_PAE, EFER_LMA, EFER_LME};
         let lme = self.guest.efer & EFER_LME != 0;
         let pg = value & CR0_PG != 0;
         let efer = if lme && pg {
@@ -797,7 +833,7 @@ impl Vcpu {
         if pg && self.guest.cr4 & CR4_PAE != 0 {
             self.pdpte_reload = true;
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Requests one second-level invalidation before the next entry.
@@ -2142,6 +2178,8 @@ impl Vcpu {
         let fs_base = self.msr.fs_base();
         let gs_base = self.msr.gs_base();
         let (sysenter_cs, sysenter_esp, sysenter_eip) = self.msr.sysenter();
+        let tsc_offset = self.msr.tsc_offset();
+        self.tsc_offset = tsc_offset;
         self.guest.efer = efer;
         self.guest.pat = pat;
         self.guest.fs.base = fs_base;
@@ -2151,6 +2189,7 @@ impl Vcpu {
         self.guest.sysenter_eip = sysenter_eip;
         // SAFETY: caller guarantees the block is loaded.
         unsafe {
+            self.control.write_u64(field::TSC_OFFSET, tsc_offset)?;
             self.control.write_u64(field::GUEST_EFER, efer)?;
             self.control.write_u64(field::GUEST_PAT, pat)?;
             self.control.write_natural(field::GUEST_FS_BASE, fs_base)?;
@@ -2299,6 +2338,11 @@ impl Vcpu {
     /// Local APIC id of this vCPU (used by CPUID leaves).
     pub fn guest_apic_id(&self) -> u8 {
         self.apicv_apic_id
+    }
+
+    /// Current guest TSC offset programmed in the control block.
+    pub fn tsc_offset(&self) -> u64 {
+        self.tsc_offset
     }
 
     /// True when hardware APICv controls are effectively planned for `caps`

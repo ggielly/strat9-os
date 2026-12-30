@@ -89,6 +89,10 @@ pub trait VcpuOps {
     fn guest_apic_id(&self) -> u8 {
         0
     }
+    /// Current guest TSC offset.
+    fn tsc_offset(&self) -> u64 {
+        0
+    }
     /// Queues `#GP(0)` for the next entry.
     ///
     /// # Safety
@@ -123,6 +127,9 @@ impl VcpuOps for Vcpu {
     fn guest_apic_id(&self) -> u8 {
         Vcpu::guest_apic_id(self)
     }
+    fn tsc_offset(&self) -> u64 {
+        Vcpu::tsc_offset(self)
+    }
     unsafe fn inject_general_protection(&mut self) -> bool {
         // SAFETY: caller contract.
         unsafe { Vcpu::inject_general_protection(self).is_ok() }
@@ -134,6 +141,8 @@ pub struct SvmBackendVcpu {
     vcpu: SvmVcpu,
     /// TSC at the start of the current time slice (`configure`).
     slice_start: u64,
+    /// Guest APIC id of this vCPU.
+    apic_id: u8,
 }
 
 /// A virtual CPU of either backend.
@@ -209,7 +218,11 @@ impl HwVcpu {
                         return Err(error.into());
                     }
                 };
-                Ok(Self::Svm(SvmBackendVcpu { vcpu, slice_start: 0 }))
+                Ok(Self::Svm(SvmBackendVcpu {
+                    vcpu,
+                    slice_start: 0,
+                    apic_id: 0,
+                }))
             }
             _ => Ok(Self::Vmx(Vcpu::new(caps, pointer)?)),
         }
@@ -526,12 +539,19 @@ pub fn set_tsc_offset(&mut self, offset: u64) {
     }
 }
 
+pub fn tsc_offset(&self) -> u64 {
+    match self {
+        Self::Vmx(v) => v.tsc_offset(),
+        Self::Svm(s) => s.vcpu.tsc_offset(),
+    }
+}
+
 /// Enables or disables hardware APICv on the next VT-x configuration.
     pub fn set_apicv_hw(&mut self, enabled: bool, apic_id: u8) {
         match self {
             Self::Vmx(v) => v.set_apicv_hw(enabled, apic_id),
             // AMD-V APIC virtualization (AVIC) is not wired yet.
-            Self::Svm(_) => {}
+            Self::Svm(s) => s.apic_id = apic_id,
         }
     }
 
@@ -654,7 +674,13 @@ impl VcpuOps for HwVcpu {
     fn guest_apic_id(&self) -> u8 {
         match self {
             Self::Vmx(v) => v.guest_apic_id(),
-            Self::Svm(_) => 0,
+            Self::Svm(s) => s.apic_id,
+        }
+    }
+    fn tsc_offset(&self) -> u64 {
+        match self {
+            Self::Vmx(v) => v.tsc_offset(),
+            Self::Svm(s) => s.vcpu.tsc_offset(),
         }
     }
     unsafe fn inject_general_protection(&mut self) -> bool {
