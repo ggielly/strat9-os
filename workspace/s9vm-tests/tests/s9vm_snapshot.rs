@@ -12,6 +12,8 @@ mod ap_sched;
 mod apic;
 #[path = "../../kernel/src/s9vm/apicv.rs"]
 mod apicv;
+#[path = "../../kernel/src/s9vm/guest.rs"]
+mod guest;
 #[path = "../../kernel/src/s9vm/iommu.rs"]
 mod iommu;
 #[path = "../../kernel/src/s9vm/mmu.rs"]
@@ -22,15 +24,63 @@ mod snapshot;
 use ap_sched::{AutoApState, AutoSched};
 use apic::{reg, LocalApic};
 use apicv::{apic_reg, Apicv};
+use guest::{GuestState, Segment};
 use iommu::{
     DeviceId, DomainId, IommuDomainSnapshot, IommuEntry, IommuSnapshot, IommuStats, LeafSize,
 };
 use mmu::Perms;
 use snapshot::{
-    fnv1a, DeviceState, MemoryRegion, SnapshotError, VcpuSnapshot, WorldSnapshot, MAGIC,
-    MAX_NAME, MAX_VCPUS, VERSION,
+    fnv1a, CpuStateSnapshot, DeviceState, MemoryRegion, SegmentSnapshot, SnapshotError,
+    VcpuSnapshot, WorldSnapshot, CPU_STATE_VERSION, MAGIC, MAX_NAME, MAX_VCPUS, VERSION,
 };
 use strat9_abi::vmm::VmmRegs;
+
+fn sample_cpu() -> CpuStateSnapshot {
+    let mut state = GuestState::long_mode_64(0x4000, 0x8000, 0x9000);
+    state.rax = 0x1111;
+    state.rbx = 0x2222;
+    state.r12 = 0x1212;
+    state.r15 = 0x1515;
+    state.rflags = 0x202 | (1 << 9);
+    state.dr7 = 0x405;
+    state.pat = 0x0007_0406_0007_0406;
+    state.es = Segment {
+        selector: 0x18,
+        base: 0,
+        limit: 0xFFFF_FFFF,
+        access_rights: guest::data_access_rights(0) | guest::AR_DEFAULT_BIG | guest::AR_GRANULARITY,
+    };
+    state.cs = Segment {
+        selector: 0x10,
+        base: 0,
+        limit: 0xFFFF_FFFF,
+        access_rights: guest::long_code_access_rights(0) | guest::AR_GRANULARITY,
+    };
+    state.fs = Segment {
+        selector: 0x33,
+        base: 0x1234_5678_9ABC_DEF0,
+        limit: 0x12345,
+        access_rights: guest::data_access_rights(3) | guest::AR_GRANULARITY,
+    };
+    state.tr = Segment {
+        selector: 0x28,
+        base: 0x8000,
+        limit: 0x67,
+        access_rights: 0x8B,
+    };
+    state.ldtr = Segment::unusable();
+    state.gdtr_base = 0x1_0000;
+    state.gdtr_limit = 0xFF;
+    state.idtr_base = 0x2_0000;
+    state.idtr_limit = 0x7FF;
+    state.sysenter_cs = 0x10;
+    state.sysenter_esp = 0x7000;
+    state.sysenter_eip = 0x5000;
+    state.pending_debug_exceptions = 0x4000;
+    state.interruptibility = 1;
+    state.activity_state = 2;
+    CpuStateSnapshot::from_guest(&state)
+}
 
 fn sample_snapshot() -> WorldSnapshot {
     let mut apic0 = LocalApic::new(0);
@@ -69,10 +119,11 @@ fn sample_snapshot() -> WorldSnapshot {
                     rflags: 0x202,
                     cr0: 0x8000_0001,
                     cr3: 0x9000,
-                    cr4: 0x20,
-                    efer: 0xD01,
-                    ..Default::default()
-                },
+                cr4: 0x20,
+                efer: 0xD01,
+                ..Default::default()
+            },
+                cpu: sample_cpu(),
                 pending_nmi: true,
                 smp_init_pending: false,
                 smp_startup_pending: Some(0x08),
@@ -90,9 +141,17 @@ fn sample_snapshot() -> WorldSnapshot {
                     rip: 0xFFFF0,
                     cr0: 0x20,
                     cr4: 0x2000,
+                rflags: 2,
+                ..Default::default()
+            },
+                cpu: CpuStateSnapshot::from_guest(&GuestState::from_abi_regs(&VmmRegs {
+                    abi_version: 7,
+                    rip: 0xFFFF0,
+                    cr0: 0x20,
+                    cr4: 0x2000,
                     rflags: 2,
                     ..Default::default()
-                },
+                })),
                 pending_nmi: false,
                 smp_init_pending: true,
                 smp_startup_pending: None,
@@ -325,4 +384,156 @@ fn oversized_metadata_is_rejected_on_encode() {
     let mut snapshot = WorldSnapshot::new();
     snapshot.cmdline = vec![b'c'; 300];
     assert_eq!(snapshot.encode(), Err(SnapshotError::LimitExceeded));
+}
+
+
+fn cpu_offset_ar_es() -> usize {
+    // version(4) + 24 u64 registers + selector(2) + base(8) + limit(4)
+    4 + 24 * 8 + 2 + 8 + 4
+}
+
+#[test]
+fn cpu_state_dto_roundtrips_every_field() {
+    let cpu = sample_cpu();
+    let bytes = cpu.encode().expect("encodes");
+    assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), CPU_STATE_VERSION);
+    let decoded = CpuStateSnapshot::decode(&bytes).expect("decodes");
+    assert_eq!(decoded, cpu);
+    let guest = decoded.to_guest();
+    assert_eq!(guest.idtr_base, 0x2_0000);
+    assert_eq!(guest.idtr_limit, 0x7FF);
+    assert_eq!(guest.gdtr_base, 0x1_0000);
+    assert_eq!(guest.gdtr_limit, 0xFF);
+    assert_eq!(guest.cs.selector, 0x10);
+    assert_eq!(guest.fs.base, 0x1234_5678_9ABC_DEF0);
+    assert_eq!(guest.fs.limit, 0x12345);
+    assert!(guest.ldtr.is_unusable());
+    assert_eq!(guest.tr.selector, 0x28);
+    assert_eq!(guest.tr.base, 0x8000);
+    assert_eq!(guest.dr7, 0x405);
+    assert_eq!(guest.pat, 0x0007_0406_0007_0406);
+    assert_eq!(guest.sysenter_cs, 0x10);
+    assert_eq!(guest.sysenter_esp, 0x7000);
+    assert_eq!(guest.sysenter_eip, 0x5000);
+    assert_eq!(guest.pending_debug_exceptions, 0x4000);
+    assert_eq!(guest.interruptibility, 1);
+    assert_eq!(guest.activity_state, 2);
+    assert_eq!(guest.r12, 0x1212);
+    assert_eq!(guest.r15, 0x1515);
+}
+
+#[test]
+fn cpu_state_dto_rejects_truncation_trailing_and_version() {
+    let bytes = sample_cpu().encode().expect("encodes");
+    for len in 0..bytes.len() {
+        assert_eq!(
+            CpuStateSnapshot::decode(&bytes[..len]),
+            Err(SnapshotError::Truncated),
+            "length {len}"
+        );
+    }
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert_eq!(
+        CpuStateSnapshot::decode(&trailing),
+        Err(SnapshotError::TrailingBytes)
+    );
+    let mut bad_version = bytes.clone();
+    bad_version[..4].copy_from_slice(&(CPU_STATE_VERSION + 1).to_le_bytes());
+    assert_eq!(
+        CpuStateSnapshot::decode(&bad_version),
+        Err(SnapshotError::UnsupportedVersion)
+    );
+}
+
+#[test]
+fn cpu_state_dto_rejects_invalid_mutations() {
+    let bytes = sample_cpu().encode().expect("encodes");
+    let mut bad_ar = bytes.clone();
+    let offset = cpu_offset_ar_es();
+    bad_ar[offset + 3] |= 0x02;
+    assert_eq!(
+        CpuStateSnapshot::decode(&bad_ar),
+        Err(SnapshotError::InvalidValue)
+    );
+    let mut bad_intr = bytes.clone();
+    let intr_offset = bytes.len() - 8;
+    bad_intr[intr_offset] = 0x10;
+    assert_eq!(
+        CpuStateSnapshot::decode(&bad_intr),
+        Err(SnapshotError::InvalidValue)
+    );
+    let base = sample_cpu();
+    let mut invalid = base;
+    invalid.rflags = 0x20;
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    let mut invalid = base;
+    invalid.rflags = 0x2 | (1 << 3);
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    let mut invalid = base;
+    invalid.interruptibility = 0x10;
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    let mut invalid = base;
+    invalid.interruptibility = 0x3;
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    let mut invalid = base;
+    invalid.interruptibility = 1;
+    invalid.rflags = 0x2;
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    let mut invalid = base;
+    invalid.activity_state = 4;
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    let mut invalid = base;
+    invalid.tr.access_rights |= 1 << 20;
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+}
+
+#[test]
+fn snapshot_carries_full_cpu_state_into_fresh_world() {
+    let snapshot = sample_snapshot();
+    let bytes = snapshot.encode().expect("encodes");
+    let decoded = WorldSnapshot::decode(&bytes).expect("decodes");
+    let cpu = decoded.vcpus[0].cpu;
+    let guest = cpu.to_guest();
+    assert_eq!(guest.idtr_base, 0x2_0000);
+    assert_eq!(guest.idtr_limit, 0x7FF);
+    assert_eq!(guest.cs.selector, 0x10);
+    assert_eq!(guest.tr.selector, 0x28);
+    // A fresh world rebuilt only from ABI registers loses IDT/segments,
+    // while the restored state preserves them.
+    let regs_only = GuestState::from_abi_regs(&decoded.vcpus[0].regs);
+    assert_ne!(regs_only.idtr_base, guest.idtr_base);
+    assert_ne!(regs_only.tr.selector, guest.tr.selector);
+    assert_ne!(regs_only.fs.base, guest.fs.base);
+    // Mutating the segment access-rights field inside a full stream is
+    // rejected (checksum recomputed to reach the CPU validation).
+    let mut tampered = bytes.clone();
+    // Locate the CPU block by its version and RAX prefix.
+    let marker = [
+        &CPU_STATE_VERSION.to_le_bytes()[..],
+        &cpu.rax.to_le_bytes()[..],
+        &cpu.rbx.to_le_bytes()[..],
+        &cpu.rcx.to_le_bytes()[..],
+        &cpu.rdx.to_le_bytes()[..],
+        &cpu.rsi.to_le_bytes()[..],
+        &cpu.rdi.to_le_bytes()[..],
+        &cpu.rbp.to_le_bytes()[..],
+        &cpu.r8.to_le_bytes()[..],
+    ]
+    .concat();
+    let start = tampered
+        .windows(marker.len())
+        .position(|window| window == marker.as_slice())
+        .expect("cpu record present");
+    tampered[start + cpu_offset_ar_es() + 3] |= 0x02;
+    let payload_len = tampered.len() - 4;
+    let checksum = fnv1a(&tampered[..payload_len]);
+    tampered[payload_len..].copy_from_slice(&checksum.to_le_bytes());
+    assert_eq!(
+        WorldSnapshot::decode(&tampered),
+        Err(SnapshotError::InvalidValue)
+    );
+    // Segment DTO round-trips independently.
+    let segment = SegmentSnapshot::from_segment(&guest.fs);
+    assert_eq!(segment.to_segment(), guest.fs);
 }

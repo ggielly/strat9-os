@@ -38,6 +38,7 @@ use strat9_abi::vmm::VmmRegs;
 
 use super::ap_sched::{AutoApState, AutoSchedSnapshot};
 use super::apic::{ApicSnapshot, LocalApic};
+use super::guest::{GuestState, Segment};
 use super::apicv::{
     ApicvSnapshot, PostedInterruptDescriptor, VirtualApic, EOI_EXIT_WORDS,
     POSTED_DESCRIPTOR_SIZE, VIRTUAL_APIC_SIZE,
@@ -51,8 +52,16 @@ use super::mmu::Perms;
 
 /// Stream magic (8 bytes).
 pub const MAGIC: [u8; 8] = *b"S9VMSNAP";
-/// Stream format version (5 adds IOMMU MSI remapping and fault queue).
-pub const VERSION: u32 = 5;
+/// Stream format version (6 adds complete per-vCPU CPU state).
+pub const VERSION: u32 = 6;
+/// Version of the CPU-state DTO record.
+pub const CPU_STATE_VERSION: u32 = 1;
+/// Architectural bits allowed in a segment access-rights word (bits 0..16).
+const SEGMENT_AR_MASK: u32 = 0x0001_FFFF;
+/// Architectural bits allowed in the interruptibility state.
+const INTERRUPTIBILITY_MASK: u32 = 0xF;
+/// Reserved RFLAGS bits (bit 1 is mandatory, bits 3, 5, 15 and 63:22 reserved).
+const RFLAGS_RESERVED: u64 = (1 << 3) | (1 << 5) | (1 << 15) | !0x003F_FFFF;
 /// Maximum vCPUs in one snapshot (mirrors `MAX_VCPUS_PER_WORLD`).
 pub const MAX_VCPUS: usize = 32;
 /// Maximum guest memory regions.
@@ -87,12 +96,234 @@ pub enum SnapshotError {
     TrailingBytes,
 }
 
+/// Serialized segment descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentSnapshot {
+    pub selector: u16,
+    pub base: u64,
+    pub limit: u32,
+    pub access_rights: u32,
+}
+
+impl SegmentSnapshot {
+    pub const fn from_segment(segment: &Segment) -> Self {
+        Self {
+            selector: segment.selector,
+            base: segment.base,
+            limit: segment.limit,
+            access_rights: segment.access_rights,
+        }
+    }
+
+    pub const fn to_segment(self) -> Segment {
+        Segment {
+            selector: self.selector,
+            base: self.base,
+            limit: self.limit,
+            access_rights: self.access_rights,
+        }
+    }
+}
+
+/// Versioned complete CPU state of one vCPU (all fields of [`GuestState`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuStateSnapshot {
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rip: u64,
+    pub rsp: u64,
+    pub rflags: u64,
+    pub cr0: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub efer: u64,
+    pub dr7: u64,
+    pub pat: u64,
+    pub es: SegmentSnapshot,
+    pub cs: SegmentSnapshot,
+    pub ss: SegmentSnapshot,
+    pub ds: SegmentSnapshot,
+    pub fs: SegmentSnapshot,
+    pub gs: SegmentSnapshot,
+    pub ldtr: SegmentSnapshot,
+    pub tr: SegmentSnapshot,
+    pub gdtr_base: u64,
+    pub gdtr_limit: u32,
+    pub idtr_base: u64,
+    pub idtr_limit: u32,
+    pub sysenter_cs: u32,
+    pub sysenter_esp: u64,
+    pub sysenter_eip: u64,
+    pub pending_debug_exceptions: u64,
+    pub interruptibility: u32,
+    pub activity_state: u32,
+}
+
+impl CpuStateSnapshot {
+    /// Captures every field of a guest CPU state.
+    pub const fn from_guest(state: &GuestState) -> Self {
+        Self {
+            rax: state.rax,
+            rbx: state.rbx,
+            rcx: state.rcx,
+            rdx: state.rdx,
+            rsi: state.rsi,
+            rdi: state.rdi,
+            rbp: state.rbp,
+            r8: state.r8,
+            r9: state.r9,
+            r10: state.r10,
+            r11: state.r11,
+            r12: state.r12,
+            r13: state.r13,
+            r14: state.r14,
+            r15: state.r15,
+            rip: state.rip,
+            rsp: state.rsp,
+            rflags: state.rflags,
+            cr0: state.cr0,
+            cr3: state.cr3,
+            cr4: state.cr4,
+            efer: state.efer,
+            dr7: state.dr7,
+            pat: state.pat,
+            es: SegmentSnapshot::from_segment(&state.es),
+            cs: SegmentSnapshot::from_segment(&state.cs),
+            ss: SegmentSnapshot::from_segment(&state.ss),
+            ds: SegmentSnapshot::from_segment(&state.ds),
+            fs: SegmentSnapshot::from_segment(&state.fs),
+            gs: SegmentSnapshot::from_segment(&state.gs),
+            ldtr: SegmentSnapshot::from_segment(&state.ldtr),
+            tr: SegmentSnapshot::from_segment(&state.tr),
+            gdtr_base: state.gdtr_base,
+            gdtr_limit: state.gdtr_limit,
+            idtr_base: state.idtr_base,
+            idtr_limit: state.idtr_limit,
+            sysenter_cs: state.sysenter_cs,
+            sysenter_esp: state.sysenter_esp,
+            sysenter_eip: state.sysenter_eip,
+            pending_debug_exceptions: state.pending_debug_exceptions,
+            interruptibility: state.interruptibility,
+            activity_state: state.activity_state,
+        }
+    }
+
+    /// Rebuilds the complete guest CPU state.
+    pub const fn to_guest(self) -> GuestState {
+        GuestState {
+            rax: self.rax,
+            rbx: self.rbx,
+            rcx: self.rcx,
+            rdx: self.rdx,
+            rsi: self.rsi,
+            rdi: self.rdi,
+            rbp: self.rbp,
+            r8: self.r8,
+            r9: self.r9,
+            r10: self.r10,
+            r11: self.r11,
+            r12: self.r12,
+            r13: self.r13,
+            r14: self.r14,
+            r15: self.r15,
+            rip: self.rip,
+            rsp: self.rsp,
+            rflags: self.rflags,
+            cr0: self.cr0,
+            cr3: self.cr3,
+            cr4: self.cr4,
+            efer: self.efer,
+            dr7: self.dr7,
+            pat: self.pat,
+            es: self.es.to_segment(),
+            cs: self.cs.to_segment(),
+            ss: self.ss.to_segment(),
+            ds: self.ds.to_segment(),
+            fs: self.fs.to_segment(),
+            gs: self.gs.to_segment(),
+            ldtr: self.ldtr.to_segment(),
+            tr: self.tr.to_segment(),
+            gdtr_base: self.gdtr_base,
+            gdtr_limit: self.gdtr_limit,
+            idtr_base: self.idtr_base,
+            idtr_limit: self.idtr_limit,
+            sysenter_cs: self.sysenter_cs,
+            sysenter_esp: self.sysenter_esp,
+            sysenter_eip: self.sysenter_eip,
+            pending_debug_exceptions: self.pending_debug_exceptions,
+            interruptibility: self.interruptibility,
+            activity_state: self.activity_state,
+        }
+    }
+
+    /// Rejects values the architecture cannot represent.
+    pub fn validate(&self) -> Result<(), SnapshotError> {
+        for segment in [
+            self.es, self.cs, self.ss, self.ds, self.fs, self.gs, self.ldtr, self.tr,
+        ] {
+            if segment.access_rights & !SEGMENT_AR_MASK != 0 {
+                return Err(SnapshotError::InvalidValue);
+            }
+        }
+        if self.rflags & 0x2 == 0 || self.rflags & RFLAGS_RESERVED != 0 {
+            return Err(SnapshotError::InvalidValue);
+        }
+        if self.interruptibility & !INTERRUPTIBILITY_MASK != 0 {
+            return Err(SnapshotError::InvalidValue);
+        }
+        const STI_BLOCKING: u32 = 1 << 0;
+        const MOV_SS_BLOCKING: u32 = 1 << 1;
+        if self.interruptibility & STI_BLOCKING != 0
+            && (self.interruptibility & MOV_SS_BLOCKING != 0 || self.rflags & (1 << 9) == 0)
+        {
+            return Err(SnapshotError::InvalidValue);
+        }
+        // Architectural activity states: active, HLT, shutdown, wait-for-SIPI.
+        if self.activity_state > 3 {
+            return Err(SnapshotError::InvalidValue);
+        }
+        Ok(())
+    }
+
+    /// Encodes the DTO into its versioned byte representation.
+    pub fn encode(&self) -> Result<Vec<u8>, SnapshotError> {
+        self.validate()?;
+        let mut out = Vec::new();
+        encode_cpu(&mut out, self);
+        Ok(out)
+    }
+
+    /// Decodes and validates a DTO byte representation.
+    pub fn decode(bytes: &[u8]) -> Result<Self, SnapshotError> {
+        let mut cursor = Cursor::new(bytes);
+        let state = decode_cpu(&mut cursor)?;
+        if cursor.remaining() != 0 {
+            return Err(SnapshotError::TrailingBytes);
+        }
+        Ok(state)
+    }
+}
+
 /// One captured vCPU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VcpuSnapshot {
     pub id: u64,
     pub apic_id: u32,
     pub regs: VmmRegs,
+    pub cpu: CpuStateSnapshot,
     pub pending_nmi: bool,
     pub smp_init_pending: bool,
     pub smp_startup_pending: Option<u8>,
@@ -177,7 +408,7 @@ impl WorldSnapshot {
         out.extend_from_slice(&self.cmdline);
         push_u32(&mut out, self.vcpus.len() as u32);
         for vcpu in &self.vcpus {
-            encode_vcpu(&mut out, vcpu);
+            encode_vcpu(&mut out, vcpu)?;
         }
         push_u32(&mut out, self.memory.len() as u32);
         for region in &self.memory {
@@ -506,7 +737,125 @@ fn decode_iommu(cursor: &mut Cursor<'_>) -> Result<IommuSnapshot, SnapshotError>
     Ok(snapshot)
 }
 
-fn encode_vcpu(out: &mut Vec<u8>, vcpu: &VcpuSnapshot) {
+fn encode_segment(out: &mut Vec<u8>, segment: &SegmentSnapshot) {
+    push_u16(out, segment.selector);
+    push_u64(out, segment.base);
+    push_u32(out, segment.limit);
+    push_u32(out, segment.access_rights);
+}
+
+fn decode_segment(cursor: &mut Cursor<'_>) -> Result<SegmentSnapshot, SnapshotError> {
+    Ok(SegmentSnapshot {
+        selector: cursor.u16()?,
+        base: cursor.u64()?,
+        limit: cursor.u32()?,
+        access_rights: cursor.u32()?,
+    })
+}
+
+fn encode_cpu(out: &mut Vec<u8>, cpu: &CpuStateSnapshot) {
+    push_u32(out, CPU_STATE_VERSION);
+    for value in [
+        cpu.rax, cpu.rbx, cpu.rcx, cpu.rdx, cpu.rsi, cpu.rdi, cpu.rbp, cpu.r8, cpu.r9, cpu.r10,
+        cpu.r11, cpu.r12, cpu.r13, cpu.r14, cpu.r15, cpu.rip, cpu.rsp, cpu.rflags, cpu.cr0,
+        cpu.cr3, cpu.cr4, cpu.efer, cpu.dr7, cpu.pat,
+    ] {
+        push_u64(out, value);
+    }
+    for segment in [
+        cpu.es, cpu.cs, cpu.ss, cpu.ds, cpu.fs, cpu.gs, cpu.ldtr, cpu.tr,
+    ] {
+        encode_segment(out, &segment);
+    }
+    push_u64(out, cpu.gdtr_base);
+    push_u32(out, cpu.gdtr_limit);
+    push_u64(out, cpu.idtr_base);
+    push_u32(out, cpu.idtr_limit);
+    push_u32(out, cpu.sysenter_cs);
+    push_u64(out, cpu.sysenter_esp);
+    push_u64(out, cpu.sysenter_eip);
+    push_u64(out, cpu.pending_debug_exceptions);
+    push_u32(out, cpu.interruptibility);
+    push_u32(out, cpu.activity_state);
+}
+
+fn decode_cpu(cursor: &mut Cursor<'_>) -> Result<CpuStateSnapshot, SnapshotError> {
+    let version = cursor.u32()?;
+    if version != CPU_STATE_VERSION {
+        return Err(SnapshotError::UnsupportedVersion);
+    }
+    let mut values = [0u64; 24];
+    for value in &mut values {
+        *value = cursor.u64()?;
+    }
+    let es = decode_segment(cursor)?;
+    let cs = decode_segment(cursor)?;
+    let ss = decode_segment(cursor)?;
+    let ds = decode_segment(cursor)?;
+    let fs = decode_segment(cursor)?;
+    let gs = decode_segment(cursor)?;
+    let ldtr = decode_segment(cursor)?;
+    let tr = decode_segment(cursor)?;
+    let gdtr_base = cursor.u64()?;
+    let gdtr_limit = cursor.u32()?;
+    let idtr_base = cursor.u64()?;
+    let idtr_limit = cursor.u32()?;
+    let sysenter_cs = cursor.u32()?;
+    let sysenter_esp = cursor.u64()?;
+    let sysenter_eip = cursor.u64()?;
+    let pending_debug_exceptions = cursor.u64()?;
+    let interruptibility = cursor.u32()?;
+    let activity_state = cursor.u32()?;
+    let state = CpuStateSnapshot {
+        rax: values[0],
+        rbx: values[1],
+        rcx: values[2],
+        rdx: values[3],
+        rsi: values[4],
+        rdi: values[5],
+        rbp: values[6],
+        r8: values[7],
+        r9: values[8],
+        r10: values[9],
+        r11: values[10],
+        r12: values[11],
+        r13: values[12],
+        r14: values[13],
+        r15: values[14],
+        rip: values[15],
+        rsp: values[16],
+        rflags: values[17],
+        cr0: values[18],
+        cr3: values[19],
+        cr4: values[20],
+        efer: values[21],
+        dr7: values[22],
+        pat: values[23],
+        es,
+        cs,
+        ss,
+        ds,
+        fs,
+        gs,
+        ldtr,
+        tr,
+        gdtr_base,
+        gdtr_limit,
+        idtr_base,
+        idtr_limit,
+        sysenter_cs,
+        sysenter_esp,
+        sysenter_eip,
+        pending_debug_exceptions,
+        interruptibility,
+        activity_state,
+    };
+    state.validate()?;
+    Ok(state)
+}
+
+fn encode_vcpu(out: &mut Vec<u8>, vcpu: &VcpuSnapshot) -> Result<(), SnapshotError> {
+    vcpu.cpu.validate()?;
     push_u64(out, vcpu.id);
     push_u32(out, vcpu.apic_id);
     let mut flags = 0u8;
@@ -608,6 +957,8 @@ fn encode_vcpu(out: &mut Vec<u8>, vcpu: &VcpuSnapshot) {
     }
     push_u32(out, vcpu.apicv.delivered_vectors);
     push_u64(out, vcpu.tsc_offset);
+    encode_cpu(out, &vcpu.cpu);
+    Ok(())
 }
 
 fn decode_vcpu(cursor: &mut Cursor<'_>) -> Result<VcpuSnapshot, SnapshotError> {
@@ -707,10 +1058,12 @@ fn decode_vcpu(cursor: &mut Cursor<'_>) -> Result<VcpuSnapshot, SnapshotError> {
     }
     let delivered_vectors = cursor.u32()?;
     let tsc_offset = cursor.u64()?;
+    let cpu = decode_cpu(cursor)?;
     Ok(VcpuSnapshot {
         id,
         apic_id,
         regs,
+        cpu,
         pending_nmi: flags & 1 != 0,
         smp_init_pending: flags & 2 != 0,
         smp_startup_pending: if flags & 4 != 0 {

@@ -62,7 +62,8 @@ use crate::{
         smp::{SmpController, DEFAULT_TSC_HZ},
         smp_ipi::{self, IpiAction},
         snapshot::{
-            DeviceState, MemoryRegion, SnapshotError, VcpuSnapshot as SnapshotVcpu, WorldSnapshot,
+            CpuStateSnapshot, DeviceState, MemoryRegion, SnapshotError,
+            VcpuSnapshot as SnapshotVcpu, WorldSnapshot,
         },
         system::{cr8_to_tpr, decode_cr8_access, tpr_to_cr8, Cr8Access},
         timing::{ExitLatencyHistogram, WorldTiming, EXIT_LATENCY_BUCKETS},
@@ -769,6 +770,8 @@ pub struct VcpuSlot {
     pub apic_id: u32,
     /// ABI register block.
     pub regs: VmmRegs,
+    /// Complete guest CPU state when it differs from `from_abi_regs(&regs)`.
+    guest: Option<GuestState>,
     /// Hardware context (created on the first `RUN`).
     hardware: Option<HwVcpu>,
     /// Guest local APIC (architectural state, MMIO page and x2APIC MSR).
@@ -1091,6 +1094,7 @@ fn new_vcpu_slot(id: u64, apic_id: u32) -> VcpuSlot {
         id,
         apic_id,
         regs,
+        guest: None,
         hardware: None,
         apic: Arc::new(SpinLock::new(LocalApic::new(apic_id))),
         pending_nmi: false,
@@ -1944,6 +1948,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
         pointer,
         hardware,
         regs,
+        guest,
         pending_nmi,
         runtime,
         apics,
@@ -1983,6 +1988,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
             pointer,
             slot.hardware.take(),
             slot.regs,
+            slot.guest.take(),
             core::mem::replace(&mut slot.pending_nmi, false),
             Arc::clone(&world.runtime),
             Arc::clone(&world.apics),
@@ -2001,6 +2007,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
         vcpu_id,
         hardware,
         regs,
+        guest,
         pending_nmi,
     };
 
@@ -2022,7 +2029,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
         },
     };
 
-    let mut guest = GuestState::from_abi_regs(&regs);
+    let mut guest = guest.unwrap_or_else(|| GuestState::from_abi_regs(&regs));
     let fixed = FixedBits::new(
         caps.cr0_fixed0,
         caps.cr0_fixed1,
@@ -2525,6 +2532,9 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
 
     if guest_loaded {
         registry.regs = regs_from_guest(hardware.guest(), &regs);
+        registry.guest = Some(*hardware.guest());
+    } else {
+        registry.guest = Some(guest);
     }
     registry.hardware = Some(hardware);
     {
@@ -2578,6 +2588,7 @@ struct RunRegistryGuard {
     vcpu_id: u64,
     hardware: Option<HwVcpu>,
     regs: VmmRegs,
+    guest: Option<GuestState>,
     pending_nmi: bool,
 }
 
@@ -2593,6 +2604,7 @@ impl Drop for RunRegistryGuard {
         };
         slot.in_guest = false;
         slot.regs = self.regs;
+        slot.guest = self.guest;
         slot.pending_nmi |= self.pending_nmi;
         if let Some(hardware) = self.hardware.take() {
             slot.hardware = Some(hardware);
@@ -2630,12 +2642,14 @@ fn apply_pending_smp(slot: &mut VcpuSlot) {
     if slot.smp_init_pending {
         slot.regs = real_mode_regs(0xFFFF0);
         slot.regs.rsp = rsp;
+        slot.guest = None;
         slot.smp_init_pending = false;
         slot.pending_nmi = false;
     }
     if let Some(vector) = slot.smp_startup_pending.take() {
         slot.regs = real_mode_regs(u64::from(vector) << 12);
         slot.regs.rsp = rsp;
+        slot.guest = None;
         slot.pending_nmi = false;
     }
 }
@@ -5016,6 +5030,10 @@ pub fn complete_exit(vcpu_id: u64, value: u64, advance: u64) -> Result<(), VcpuR
             .ok_or(VcpuRegistryError::Unknown)?;
         slot.regs.rax = value;
         slot.regs.rip = slot.regs.rip.wrapping_add(advance);
+        if let Some(guest) = slot.guest.as_mut() {
+            guest.rax = slot.regs.rax;
+            guest.rip = slot.regs.rip;
+        }
         if slot.auto_sched.complete_policy() {
             Some(Arc::clone(&slot.run_wait))
         } else {
@@ -5289,6 +5307,7 @@ pub fn set_vcpu_regs(
         return Err(VcpuRegistryError::Thread);
     }
     slot.regs = *regs;
+    slot.guest = None;
     Ok(())
 }
 
@@ -5389,10 +5408,19 @@ pub fn export_snapshot(world_id: u64) -> Option<Vec<u8>> {
     snapshot.cmdline = world.cmdline[..world.cmdline_len].to_vec();
     for slot in &world.vcpus {
         let apic = slot.apic.lock().snapshot();
+        let cpu = match slot.hardware.as_ref() {
+            Some(hardware) => CpuStateSnapshot::from_guest(hardware.guest()),
+            None => CpuStateSnapshot::from_guest(
+                &slot
+                    .guest
+                    .unwrap_or_else(|| GuestState::from_abi_regs(&slot.regs)),
+            ),
+        };
         snapshot.vcpus.push(SnapshotVcpu {
             id: slot.id,
             apic_id: slot.apic_id,
             regs: slot.regs,
+            cpu,
             pending_nmi: slot.pending_nmi,
             smp_init_pending: slot.smp_init_pending,
             smp_startup_pending: slot.smp_startup_pending,
@@ -5504,6 +5532,8 @@ pub fn restore_snapshot(world_id: u64, bytes: &[u8]) -> Result<u32, SnapshotRest
             return Err(SnapshotRestoreError::LayoutMismatch);
         };
         slot.regs = snap_vcpu.regs;
+        slot.guest = Some(snap_vcpu.cpu.to_guest());
+        slot.hardware = None;
         slot.pending_nmi = snap_vcpu.pending_nmi;
         slot.smp_init_pending = snap_vcpu.smp_init_pending;
         slot.smp_startup_pending = snap_vcpu.smp_startup_pending;

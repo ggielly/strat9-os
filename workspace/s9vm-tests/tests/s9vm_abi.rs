@@ -86,7 +86,7 @@ fn p0_block_does_not_collide_with_iommu_block() {
 fn abi_version_is_current() {
     // Version 6: append-only IOMMU mapping surface over version 5.
     assert_eq!(abi::VMM_ABI_VERSION, 7);
-    assert_eq!(abi::VMM_SNAPSHOT_FORMAT_VERSION, 5);
+    assert_eq!(abi::VMM_SNAPSHOT_FORMAT_VERSION, 6);
     assert_eq!(abi::VMM_SNAPSHOT_MAX_BYTES, 16 * 1024 * 1024);
 }
 
