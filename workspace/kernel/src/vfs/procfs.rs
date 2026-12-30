@@ -102,6 +102,9 @@ impl ProcScheme {
             "meminfo" => Ok(ProcEntry::File(self.get_meminfo())),
             "version" => Ok(ProcEntry::File(self.get_version())),
             "silos" => Ok(ProcEntry::File(self.get_silos())),
+            "drivers" => Ok(ProcEntry::File(crate::hardware::driver::format_list())),
+            "devices" => Ok(ProcEntry::File(crate::hardware::device::format_list())),
+            "modules" => Ok(ProcEntry::File(crate::hardware::module::format_list())),
             _ => Err(SyscallError::NotFound),
         }
     }
@@ -338,6 +341,9 @@ impl Scheme for ProcScheme {
                     "meminfo" => 11,
                     "version" => 12,
                     "silos" => 13,
+                    "drivers" => 14,
+                    "devices" => 15,
+                    "modules" => 16,
                     "self/status" => Self::encode_id(
                         KIND_PROC_STATUS,
                         current_pid().map(|p| p as u64).unwrap_or(0),
@@ -402,7 +408,7 @@ impl Scheme for ProcScheme {
         let (kind, pid) = Self::decode_id(file_id);
         let content = if file_id == 0 {
             // Root directory listing
-            let mut list = String::from("self\ncpuinfo\nmeminfo\nversion\n");
+            let mut list = String::from("self\ncpuinfo\nmeminfo\nversion\ndrivers\ndevices\nmodules\n");
             if let Some(tasks) = get_all_tasks() {
                 for task in tasks {
                     let _ = writeln!(list, "{}", task.pid);
@@ -420,6 +426,9 @@ impl Scheme for ProcScheme {
                 (0, 11) => self.get_meminfo(),
                 (0, 12) => self.get_version(),
                 (0, 13) => self.get_silos(),
+                (0, 14) => crate::hardware::driver::format_list(),
+                (0, 15) => crate::hardware::device::format_list(),
+                (0, 16) => crate::hardware::module::format_list(),
                 (KIND_PROC_STATUS, _) => {
                     let tasks = get_all_tasks().ok_or(SyscallError::NotFound)?;
                     let task = tasks
@@ -543,6 +552,21 @@ impl Scheme for ProcScheme {
                 ino: 13,
                 file_type: DT_REG,
                 name: String::from("silos"),
+            });
+            entries.push(DirEntry {
+                ino: 14,
+                file_type: DT_REG,
+                name: String::from("drivers"),
+            });
+            entries.push(DirEntry {
+                ino: 15,
+                file_type: DT_REG,
+                name: String::from("devices"),
+            });
+            entries.push(DirEntry {
+                ino: 16,
+                file_type: DT_REG,
+                name: String::from("modules"),
             });
             if let Some(tasks) = get_all_tasks() {
                 for task in tasks {

@@ -87,7 +87,13 @@ fn alloc_contiguous_low(order: u8, len: usize) -> Option<PhysFrame> {
         .ok()?;
         let base = frame.start_address.as_u64();
         if base.checked_add(len as u64).map_or(false, |end| end <= 1u64 << 32) {
-            return Some(frame);
+            if crate::hardware::module::charge_dma("rtl8139", len) {
+                return Some(frame);
+            }
+            crate::sync::with_irqs_disabled(|token| {
+                crate::memory::free_phys_contiguous(token, frame, order);
+            });
+            return None;
         }
         crate::sync::with_irqs_disabled(|token| {
             crate::memory::free_phys_contiguous(token, frame, order);
@@ -422,6 +428,10 @@ pub fn init() {
             pci_dev.device_id
         );
 
+        let handle = match pci_dev.claim("rtl8139") {
+            Ok(handle) => handle,
+            Err(_) => continue,
+        };
         pci_dev.enable_bus_master();
         pci_dev.enable_io_space();
 
@@ -430,9 +440,11 @@ pub fn init() {
                 let arc = Arc::new(device);
                 RTL8139_DEVICES.lock().push(arc.clone());
                 let _iface = crate::hardware::nic::register_device(arc);
+                let _ = handle.start();
             }
             Err(e) => {
                 log::warn!("RTL8139: Failed to initialize device: {}", e);
+                handle.fail();
             }
         }
     }

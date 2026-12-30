@@ -200,7 +200,12 @@ pub fn sys_pci_enum(
 /// SYS_PCI_RESCAN: invalidate the cached inventory and re-enumerate.
 pub fn sys_pci_rescan() -> Result<u64, SyscallError> {
     crate::silo::require_silo_admin()?;
-    Ok(pci::rescan() as u64)
+    let count = pci::rescan() as u64;
+    // Event-driven hotplug notification: an explicit rescan refreshes the
+    // hotplug inventory immediately instead of waiting for the 500 ms
+    // fallback watchdog.
+    crate::hardware::nic::hotplug::poll_pci();
+    Ok(count)
 }
 
 /// SYS_PCI_CFG_READ: read from PCI configuration space.

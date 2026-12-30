@@ -900,6 +900,26 @@ pub fn register_nic_irq_vector(vector: u8) {
     log::info!("NIC IRQ vector {:#x} registered", vector);
 }
 
+/// Register the ACPI SCI handler on the legacy IRQ line from the FADT.
+/// The handler clears the PM1/GPE status sources and wakes the hotplug thread.
+pub fn register_acpi_sci_irq(irq: u8) {
+    let vector = if irq < 16 {
+        super::pic::PIC1_OFFSET + irq
+    } else {
+        irq
+    };
+    lock_idt_storage();
+    unsafe {
+        let idt = &raw mut IDT_STORAGE.idt;
+        (&mut *idt)[vector]
+            .set_handler_fn(acpi_sci_handler)
+            .set_code_selector(KERNEL_CODE_SELECTOR);
+        (*idt).load_unsafe();
+    }
+    unlock_idt_storage();
+    log::info!("ACPI SCI IRQ {} registered on vector {:#x}", irq, vector);
+}
+
 // =============================================
 // CPU Exception Handlers
 // =============================================
@@ -2428,6 +2448,17 @@ extern "x86-interrupt" fn nic_handler(stack_frame: InterruptStackFrame) {
     } else {
         let irq = crate::hardware::nic::NIC_IRQ_LINE.load(core::sync::atomic::Ordering::Relaxed);
         pic::end_of_interrupt(irq);
+    }
+}
+
+/// ACPI SCI handler: clears PM1/GPE status and wakes the hotplug thread.
+extern "x86-interrupt" fn acpi_sci_handler(stack_frame: InterruptStackFrame) {
+    let _gs = SwapGsGuard::new((stack_frame.code_segment.0 & 3) == 3);
+    crate::hardware::nic::hotplug::on_sci_interrupt();
+    if super::apic::is_initialized() {
+        super::apic::eoi();
+    } else {
+        pic::end_of_interrupt(9);
     }
 }
 

@@ -283,6 +283,7 @@ pub mod idt {
     pub fn register_xhci_irq(_irq: u8) {}
     pub fn register_xhci_irq_vector(_irq: u8) {}
     pub fn register_nic_irq(_irq: u8) {}
+    pub fn register_acpi_sci_irq(_irq: u8) {}
 }
 
 use core::arch::asm;

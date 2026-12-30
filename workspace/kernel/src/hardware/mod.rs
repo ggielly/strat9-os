@@ -26,8 +26,14 @@
 //! for component trait, PCI enumeration, and driver categories.
 
 pub mod amdgpu;
+pub mod device;
+pub mod driver;
 pub mod ec;
 pub mod iommu;
+pub mod module;
+pub mod module_loader;
+#[cfg(feature = "selftest")]
+pub mod kmod_selftest_image;
 pub mod nic;
 pub mod pci_client;
 pub mod storage;
@@ -37,7 +43,12 @@ pub mod usb;
 pub mod video;
 pub mod virtio;
 
-/// Performs the init operation.
+/// Early hardware base init: IOMMU discovery, EC, thermal.
+///
+/// Driver probing is orchestrated by the hardware-stage components
+/// (`nic_init`, `storage_init`, `timer_init`, `usb_init`, `gpu_init`) through
+/// the declarative driver registry, so this function no longer calls driver
+/// probes directly.
 pub fn init() {
     // Parse DMAR/IVRS and record the discovery summary.  This never programs
     // translation: `iommu::activate()` stays false until the backend is ready.
@@ -57,27 +68,15 @@ pub fn init() {
         }
     }
     ec::init();
-    crate::arch::speaker::beep_phase(7); // EC
     thermal::init();
-    crate::arch::speaker::beep_phase(8); // Thermal
-    nic::init();
-    crate::arch::speaker::beep_phase(9); // NIC
-    timer::init();
-    crate::arch::speaker::beep_phase(11); // Timer
+}
 
-    // USB is initialized by its own component (`usb_init`) in the hardware
-    // stage, not here: no early USB/Bluetooth probe before storage.
-
-    if crate::debug_cfg::STORAGE_ENABLED {
-        storage::init();
-    } else {
-        log::warn!("[storage] hardware storage probe disabled (STORAGE_ENABLED=false)");
-    }
-    crate::arch::speaker::beep_phase(10); // Storage
+/// GPU/video init: VirtIO GPU, AMD GPU, framebuffer.
+pub fn gpu_init() {
+    module::register_builtin("virtio_gpu");
+    module::register_builtin("amdgpu");
+    module::register_builtin("framebuffer");
     virtio::gpu::init();
-    crate::arch::speaker::beep_phase(13); // VirtIO GPU
     amdgpu::init();
-    crate::arch::speaker::beep_phase(14); // AMDGPU
     video::framebuffer::init();
-    crate::arch::speaker::beep_phase(15); // Framebuffer
 }
