@@ -32,6 +32,8 @@ pub mod ec;
 pub mod iommu;
 pub mod module;
 pub mod module_loader;
+#[cfg(feature = "selftest")]
+pub mod kmod_selftest_image;
 pub mod nic;
 pub mod pci_client;
 pub mod storage;

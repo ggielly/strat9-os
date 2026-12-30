@@ -186,6 +186,8 @@ fn silo_init() -> Result<(), ComponentInitError> {
 /// PCI bus enumeration and early hardware probing.
 #[component::init_component(hardware, priority = 0)]
 fn pci_init() -> Result<(), ComponentInitError> {
+    #[cfg(feature = "selftest")]
+    crate::hardware::module_loader::run_selftest();
     crate::hardware::module_loader::run_pending_inits();
     crate::hardware::init();
     log::info!("[component] PCI and hardware framework initialized");

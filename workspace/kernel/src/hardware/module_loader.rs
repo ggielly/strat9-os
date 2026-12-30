@@ -401,10 +401,22 @@ pub fn load_elf_module(name: &'static str, bytes: &[u8]) -> Result<u64, &'static
     }
 }
 
+/// Selftest: load the signed KMOD test image embedded by
+/// `tools/kmod-selftest/build_kmod.py`. Its `init` returns 0 only if the
+/// `R_X86_64_PC32` relocation to the rodata constant was applied correctly.
+#[cfg(feature = "selftest")]
+pub fn run_selftest() {
+    use crate::hardware::kmod_selftest_image::{KEY_ID, KMOD_IMAGE, PUBLIC_KEY};
+    let _ = crate::crypto::register_trusted_key(KEY_ID, PUBLIC_KEY, "kmod-selftest");
+    match load_signed_module("kmod_selftest", KMOD_IMAGE) {
+        Ok(base) => crate::serial_println!("[kmod-selftest] loaded at {:#x}", base),
+        Err(err) => crate::serial_println!("[kmod-selftest] load failed: {}", err),
+    }
+}
+
 /// Execute queued module init functions. Called during the hardware stage,
 /// once the scheduler and VFS are ready.
-pub fn run_pending_inits() -> usize {
-    let pending: Vec<(&'static str, u64)> = {
+pub fn run_pending_inits() -> usize {    let pending: Vec<(&'static str, u64)> = {
         let mut guard = PENDING_INITS.lock();
         core::mem::take(&mut *guard)
     };

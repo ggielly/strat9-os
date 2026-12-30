@@ -1034,63 +1034,41 @@ impl KernelStack {
     pub const GUARD_OFFSET: usize = 0x100;
     pub const GUARD_VALUE: u64 = 0x5AFE_6A2D_C0DE_57AC;
 
-    /// Allocate a new kernel stack using the buddy allocator
+    /// Allocate a kernel stack with a real unmapped guard page: the stack
+    /// lives in the vmalloc arena (RW, NX) and the 4 KiB page immediately
+    /// below `virt_base` is left unmapped, so a downward overflow faults.
     pub fn allocate(size: usize) -> Result<Self, &'static str> {
         if !(64..=1024 * 1024).contains(&size) {
             return Err("Unsupported kernel stack size");
         }
-        // Calculate number of pages needed (round up)
         let pages = (size + 4095) / 4096;
-        let order = pages.next_power_of_two().trailing_zeros() as u8;
+        let total = pages
+            .checked_mul(4096)
+            .and_then(|v| v.checked_add(4096))
+            .ok_or("Kernel stack size overflow")?;
 
-        crate::serial_println!("[trace][task] kstack allocate begin size={}", size);
-        crate::serial_println!(
-            "[trace][task] kstack allocate pages={} order={}",
-            pages,
-            order
-        );
-
-        crate::serial_println!(
-            "[trace][task] kstack allocate calling allocate_frames order={}",
-            order
-        );
-        let frame = crate::sync::with_irqs_disabled(|token| {
-            crate::memory::allocate_kernel_stack_frames(token, order)
+        let raw = crate::sync::with_irqs_disabled(|token| {
+            crate::memory::vmalloc::vmalloc(total, token)
         })
         .map_err(|_| "Failed to allocate kernel stack")?;
-        crate::serial_println!(
-            "[trace][task] kstack allocate frame phys={:#x}",
-            frame.start_address.as_u64()
-        );
+        let guard_virt = raw as u64;
 
-        let phys_base = frame.start_address;
-        let virt_base = VirtAddr::new(crate::memory::phys_to_virt(phys_base.as_u64()));
-        crate::serial_println!(
-            "[trace][task] kstack allocate virt_base={:#x}",
-            virt_base.as_u64()
+        // Unmap the guard page at the bottom of the allocation.
+        let guard_page = crate::x86_crate_shim::structures::paging::Page::containing_address(
+            VirtAddr::new(guard_virt),
         );
+        crate::memory::paging::unmap_page_kernel(guard_page)
+            .map_err(|_| "Failed to unmap kernel stack guard page")?;
+        crate::memory::shootdown_range(guard_virt, guard_virt + 4096);
 
-        // Zero out the stack for safety
+        let virt_base = VirtAddr::new(guard_virt + 4096);
+        let phys_base = crate::memory::paging::translate(virt_base)
+            .map(|p| PhysAddr::new(p.as_u64()))
+            .unwrap_or(PhysAddr::new(0));
+
+        // Zero out the stack for safety.
         unsafe {
             core::ptr::write_bytes(virt_base.as_mut_ptr::<u8>(), 0, size);
-        }
-        crate::serial_println!("[trace][task] kstack allocate memset done");
-
-        // Debug: verify zeroing worked
-        unsafe {
-            let first_word = *(virt_base.as_ptr::<u64>());
-            let mid_offset = size / 2;
-            let mid_word = *((virt_base.as_u64() + mid_offset as u64) as *const u64);
-            let last_offset = size - 8;
-            let last_word = *((virt_base.as_u64() + last_offset as u64) as *const u64);
-            if first_word != 0 || mid_word != 0 || last_word != 0 {
-                crate::serial_force_println!(
-                    "[WARN] kstack zeroing failed! first={:#x} mid={:#x} last={:#x}",
-                    first_word,
-                    mid_word,
-                    last_word
-                );
-            }
         }
 
         // Arm the software underflow canary at the bottom margin.
@@ -1126,16 +1104,9 @@ impl KernelStack {
 impl Drop for KernelStack {
     /// Performs the drop operation.
     fn drop(&mut self) {
-        use crate::memory::frame::PhysFrame;
-
-        let pages = (self.size + 4095) / 4096;
-        let order = pages.next_power_of_two().trailing_zeros() as u8;
-        let frame = PhysFrame {
-            start_address: self.base,
-        };
-
+        let raw = (self.virt_base.as_u64() - 4096) as *mut u8;
         crate::sync::with_irqs_disabled(|token| {
-            crate::memory::free_kernel_stack_frames(token, frame, order);
+            let _ = crate::memory::vmalloc::vfree(raw, token);
         });
     }
 }

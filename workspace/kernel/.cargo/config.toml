@@ -18,11 +18,11 @@ rustflags = [
     # N3 send() captures sender_rip via [rbp + 8]; frame pointers mandatory.
     "-C",
     "force-frame-pointers=yes",
-    # TODO: re-enable if ed25519-dalek is restored
-    # "--cfg",
-    # "curve25519_dalek_backend=\"fiat\"",
-    # "--cfg",
-    # "curve25519_dalek_bits=\"32\"",
+    # curve25519-dalek SIMD backend crashes LLVM in release; use fiat.
+    "--cfg",
+    "curve25519_dalek_backend=\"fiat\"",
+    "--cfg",
+    "curve25519_dalek_bits=\"32\"",
 ]
 
 [target.riscv64imac-unknown-none-elf]
