@@ -104,6 +104,7 @@ pub use keyboard::mouse;
 pub mod keyfeed;
 pub mod launch;
 pub mod linuxboot;
+pub mod linuxload;
 pub mod machine;
 pub mod memmap;
 pub mod mmu;

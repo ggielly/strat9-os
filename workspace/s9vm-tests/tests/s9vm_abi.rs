@@ -84,8 +84,8 @@ fn p0_block_does_not_collide_with_iommu_block() {
 
 #[test]
 fn abi_version_is_current() {
-    // Version 8: append-only display console surface over version 7.
-    assert_eq!(abi::VMM_ABI_VERSION, 8);
+    // Version 9: append-only Linux bzImage loader surface over version 8.
+    assert_eq!(abi::VMM_ABI_VERSION, 9);
 }
 
 #[test]
@@ -547,4 +547,19 @@ fn chunked_disk_syscall_numbers_are_stable() {
     assert_eq!(SYS_VMM_DISK_WRITE, 609);
     assert_eq!(SYS_VMM_DISK_BEGIN, SYS_VMM_DISPLAY_INPUT + 1);
     assert_eq!(SYS_VMM_DISK_WRITE, SYS_VMM_DISK_BEGIN + 1);
+}
+
+#[test]
+fn linux_loader_surface_is_stable_and_bounded() {
+    use core::mem::{align_of, size_of};
+    assert_eq!(SYS_VMM_LOAD_LINUX, 612);
+    assert_eq!(abi::VMM_LINUX_ABI_VERSION, 1);
+    assert_eq!(abi::VMM_LINUX_IMAGE_MAX, 16 * 1024 * 1024);
+    assert_eq!(abi::VMM_LINUX_INITRD_MAX, 16 * 1024 * 1024);
+    assert_eq!(abi::VMM_LINUX_CMDLINE_MAX, 2048);
+    assert_eq!(abi::regs_flags::BOOT_PROTOCOL_64, 1);
+    assert_eq!(size_of::<abi::VmmLinuxRequest>(), 56);
+    assert_eq!(align_of::<abi::VmmLinuxRequest>(), 8);
+    assert_eq!(size_of::<abi::VmmLinuxInfo>(), 88);
+    assert_eq!(align_of::<abi::VmmLinuxInfo>(), 8);
 }

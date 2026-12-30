@@ -51,7 +51,27 @@
 /// [`VMM_DISPLAY_ABI_VERSION`], plus the chunked disk provisioning calls
 /// `SYS_VMM_DISK_BEGIN` (608) and `SYS_VMM_DISK_WRITE` (609) for guest disks
 /// larger than [`VMM_DISK_MAX_BYTES`]. No existing structure changed.
-pub const VMM_ABI_VERSION: u32 = 8;
+///
+/// Version 9 is append-only over version 8: it adds the Linux `bzImage` loader
+/// call `SYS_VMM_LOAD_LINUX` (612) with [`VmmLinuxRequest`] and
+/// [`VmmLinuxInfo`], and defines the first reserved flag bit of [`VmmRegs`]
+/// ([`regs_flags::BOOT_PROTOCOL_64`]). No existing structure size changed.
+pub const VMM_ABI_VERSION: u32 = 9;
+
+/// Optional flags of [`VmmRegs::flags`].
+///
+/// The field was reserved (zero) before version 9; the bits below are the only
+/// defined ones. Other bits must be zero.
+pub mod regs_flags {
+    /// Enter the 64-bit x86 boot protocol state: `CS = 0x10`,
+    /// `DS = ES = SS = 0x18` and `GDTR` pointing at the loader GDT
+    /// (`0x6000`, limit 23). The kernel still takes `RIP`, `RSP`, `RSI`
+    /// (boot parameters), `CR3` and the control registers from the rest of
+    /// [`VmmRegs`].
+    pub const BOOT_PROTOCOL_64: u32 = 1 << 0;
+    /// Every defined bit.
+    pub const ALL: u32 = BOOT_PROTOCOL_64;
+}
 
 /// Maximum number of registers exposed by [`VmmRegs`] (general-purpose registers).
 pub const VMM_REG_COUNT: usize = 16;
@@ -320,6 +340,99 @@ pub struct VmmImageInfo {
     /// Highest guest-physical address covered (exclusive).
     pub span_max: u64,
 }
+
+/// Version of the Linux boot-protocol loader structures ([`VmmLinuxRequest`],
+/// [`VmmLinuxInfo`]). Independent of [`VMM_ABI_VERSION`] so the two evolve
+/// separately.
+pub const VMM_LINUX_ABI_VERSION: u32 = 1;
+
+/// Maximum size of a Linux `bzImage` accepted by `SYS_VMM_LOAD_LINUX`
+/// (16 MiB, the single `UserSlice` bound).
+pub const VMM_LINUX_IMAGE_MAX: usize = 16 * 1024 * 1024;
+
+/// Maximum size of the Linux kernel command line (including its NUL).
+///
+/// Mirrors the 2 KiB command-line buffer of the boot-protocol loader.
+pub const VMM_LINUX_CMDLINE_MAX: usize = 2048;
+
+/// Maximum size of the optional Linux initrd accepted by `SYS_VMM_LOAD_LINUX`
+/// (16 MiB, the single `UserSlice` bound).
+pub const VMM_LINUX_INITRD_MAX: usize = 16 * 1024 * 1024;
+
+/// Request of `SYS_VMM_LOAD_LINUX` (612): load a Linux `bzImage` (64-bit boot
+/// protocol) into a world.
+///
+/// Size: 56 bytes, alignment 8. `abi_version` must be
+/// [`VMM_LINUX_ABI_VERSION`]; `reserved` must be zero. The image and command
+/// line pointers reference caller buffers copied before any guest page is
+/// mapped. `initrd_len == 0` means "no initrd" and `initrd_ptr` is ignored.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmLinuxRequest {
+    /// [`VMM_LINUX_ABI_VERSION`].
+    pub abi_version: u32,
+    /// Reserved, must be zero.
+    pub reserved: u32,
+    /// User pointer to the `bzImage` bytes.
+    pub image_ptr: u64,
+    /// Image length in bytes (1..=[`VMM_LINUX_IMAGE_MAX`]).
+    pub image_len: u64,
+    /// User pointer to the command line bytes.
+    pub cmdline_ptr: u64,
+    /// Command line length in bytes (0..=[`VMM_LINUX_CMDLINE_MAX`]); a
+    /// terminating NUL is appended when absent.
+    pub cmdline_len: u64,
+    /// User pointer to the optional initrd bytes (ignored when length is 0).
+    pub initrd_ptr: u64,
+    /// Initrd length in bytes (0..=[`VMM_LINUX_INITRD_MAX`]).
+    pub initrd_len: u64,
+}
+
+static_assertions::assert_eq_size!(VmmLinuxRequest, [u8; 56]);
+static_assertions::const_assert_eq!(core::mem::align_of::<VmmLinuxRequest>(), 8);
+
+/// Result of `SYS_VMM_LOAD_LINUX` (612): the 64-bit boot-protocol hand-off
+/// state of the loaded Linux kernel.
+///
+/// Size: 88 bytes, alignment 8. All addresses are guest-physical. The policy
+/// loads `entry` into `RIP`, `stack_top` into `RSP`, `boot_params_gpa` into
+/// `RSI`, `cr3` into `CR3`, and enters long mode with `regs_flags::
+/// BOOT_PROTOCOL_64` (so the kernel installs the `CS = 0x10`,
+/// `DS/ES/SS = 0x18` segments and the GDT at `gdt_gpa`). `kernel_base` and
+/// `kernel_end` delimit the `init_size` runtime window; `initrd_gpa` is zero
+/// when no initrd was loaded; `span_min`/`span_max` bound every guest RAM
+/// range mapped by this call.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmLinuxInfo {
+    /// ABI version of the loader structures ([`VMM_LINUX_ABI_VERSION`]).
+    pub abi_version: u32,
+    /// Byte limit of the boot GDT.
+    pub gdt_limit: u32,
+    /// Guest-physical 64-bit entry point (`kernel_base + 0x200`).
+    pub entry: u64,
+    /// Guest-physical `struct boot_params` zero page.
+    pub boot_params_gpa: u64,
+    /// Guest-physical boot GDT.
+    pub gdt_gpa: u64,
+    /// Initial `%rsp`.
+    pub stack_top: u64,
+    /// Guest page-table root (`CR3`).
+    pub cr3: u64,
+    /// Protected-mode kernel load address.
+    pub kernel_base: u64,
+    /// End of the `init_size` runtime window.
+    pub kernel_end: u64,
+    /// Guest-physical initrd address (0 when none).
+    pub initrd_gpa: u64,
+    /// Lowest guest-physical address mapped by the load (inclusive).
+    pub span_min: u64,
+    /// Highest guest-physical address mapped by the load (exclusive).
+    pub span_max: u64,
+}
+
+static_assertions::assert_eq_size!(VmmLinuxInfo, [u8; 88]);
+static_assertions::const_assert_eq!(core::mem::align_of::<VmmLinuxInfo>(), 8);
 
 /// Kind of [`VmmVcpuInfo::flags`] bits.
 ///
@@ -686,6 +799,8 @@ mod tests {
         assert_eq!(size_of::<VmmWorldEntry>(), 72);
         assert_eq!(size_of::<VmmWorldStats>(), 96);
         assert_eq!(size_of::<VmmImageInfo>(), 40);
+        assert_eq!(size_of::<VmmLinuxRequest>(), 56);
+        assert_eq!(size_of::<VmmLinuxInfo>(), 88);
         assert_eq!(size_of::<VmmVcpuInfo>(), 32);
         assert_eq!(size_of::<VmmCpuidPolicy>(), 56);
         assert_eq!(size_of::<VmmIommuMap>(), 40);
@@ -711,7 +826,7 @@ mod tests {
 
     #[test]
     fn boot_handoff_version_and_module_bound_are_stable() {
-        assert_eq!(VMM_ABI_VERSION, 8);
+        assert_eq!(VMM_ABI_VERSION, 9);
         assert_eq!(VMM_MODULE_MAX_BYTES, 16 * 1024 * 1024);
     }
 

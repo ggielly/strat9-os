@@ -1549,6 +1549,55 @@ pub fn load_image(
     Ok(loaded)
 }
 
+/// Loads a Linux `bzImage` (64-bit boot protocol) into a world.
+///
+/// Parses and plans the image, maps the low boot objects, the `init_size`
+/// kernel window and the optional initrd, copies the protected-mode kernel
+/// and the boot objects, builds the `boot_params` zero page and the guest
+/// identity page tables. The whole operation runs under one exclusive memory
+/// transaction: any failure unmaps the ranges installed by this call and
+/// leaves the world intact.
+pub fn load_linux_boot(
+    world_id: u64,
+    caps: &HwCaps,
+    image_bytes: &[u8],
+    cmdline: &[u8],
+    initrd: Option<&[u8]>,
+) -> Result<crate::s9vm::linuxload::LinuxLoadInfo, VmError> {
+    let rsdp = {
+        let worlds = WORLDS.lock();
+        worlds
+            .get(&world_id)
+            .map(|world| world.acpi_base)
+            .unwrap_or(0)
+    };
+    let info = with_world_memory(world_id, caps, |memory| {
+        crate::s9vm::linuxload::load_linux_into_world(
+            memory,
+            caps,
+            image_bytes,
+            cmdline,
+            initrd,
+            rsdp,
+        )
+    })?;
+    log::info!(
+        "[s9vm] linux loaded: entry={:#x} base={:#x} end={:#x} boot_params={:#x} \
+         gdt={:#x} stack={:#x} cr3={:#x} initrd={:#x} span={:#x}..{:#x}",
+        info.entry,
+        info.kernel_base,
+        info.kernel_end,
+        info.boot_params_gpa,
+        info.gdt_gpa,
+        info.stack_top,
+        info.cr3,
+        info.initrd_gpa,
+        info.span_min,
+        info.span_max
+    );
+    Ok(info)
+}
+
 fn rollback_load_mappings(memory: &mut WorldMemory, mapped: &[(u64, u64)]) {
     for &(gpa, _) in mapped.iter().rev() {
         if !memory.unmap_mapping(gpa) {

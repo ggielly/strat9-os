@@ -598,6 +598,8 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_VMM_DISK_BEGIN => vmm::sys_vmm_disk_begin(arg1, arg2),
         #[cfg(target_arch = "x86_64")]
         SYS_VMM_DISK_WRITE => vmm::sys_vmm_disk_write(arg1, arg2, arg3, arg4),
+        #[cfg(target_arch = "x86_64")]
+        SYS_VMM_LOAD_LINUX => vmm::sys_vmm_load_linux(arg1, arg2, arg3),
 
         // Storage syscalls (600-699) ========================================
         SYS_VOLUME_READ => volume::sys_volume_read(arg1, arg2, arg3, arg4),

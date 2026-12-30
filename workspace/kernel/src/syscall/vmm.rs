@@ -55,9 +55,11 @@ use alloc::{vec, vec::Vec};
 use strat9_abi::vmm::{
     iommu_flags, iommu_passthrough_flags, state, vcpu_flags, VmmApicvInfo, VmmCpuidPolicy,
     VmmDisplayInfo, VmmDisplayInputEvent, VmmDisplayReadRequest, VmmImageInfo, VmmInfo,
-    VmmIommuMap, VmmIommuPassthrough, VmmRegs, VmmVcpuInfo, VmmWorldEntry, VmmWorldStats,
+    VmmIommuMap, VmmIommuPassthrough, VmmLinuxInfo, VmmLinuxRequest, VmmRegs, VmmVcpuInfo,
+    VmmWorldEntry, VmmWorldStats,
     VMM_ABI_VERSION, VMM_CMDLINE_MAX, VMM_DISK_MAX_BYTES, VMM_DISK_SECTOR_SIZE,
-    VMM_DISPLAY_ABI_VERSION, VMM_DISPLAY_MAX_READ, VMM_IOMMU_MAX_MAP_BYTES, VMM_LIST_MAX,
+    VMM_DISPLAY_ABI_VERSION, VMM_DISPLAY_MAX_READ, VMM_IOMMU_MAX_MAP_BYTES, VMM_LINUX_ABI_VERSION,
+    VMM_LINUX_CMDLINE_MAX, VMM_LINUX_IMAGE_MAX, VMM_LINUX_INITRD_MAX, VMM_LIST_MAX,
     VMM_MODULE_MAX_BYTES, VMM_NAME_MAX, VMM_VCPU_LIST_MAX,
 };
 
@@ -1096,6 +1098,86 @@ pub fn sys_vmm_load_image(
         span_min: loaded.span_min,
         span_max: loaded.span_max,
         ..VmmImageInfo::default()
+    };
+    write_struct_to(&out, 0, &info)?;
+    Ok(0)
+}
+
+/// SYS_VMM_LOAD_LINUX (612): loads a Linux `bzImage` (64-bit boot protocol)
+/// into a world.
+///
+/// The request structure and the image, command line and optional initrd are
+/// copied out of the caller address space before any guest page is mapped.
+/// All lengths are bounded by the ABI constants; the loader is transactional.
+/// On success the boot hand-off state is written as a [`VmmLinuxInfo`].
+pub fn sys_vmm_load_linux(
+    vmm_handle: u64,
+    req_ptr: u64,
+    out_ptr: u64,
+) -> Result<u64, SyscallError> {
+    let required = CapPermissions {
+        write: true,
+        ..CapPermissions::none()
+    };
+    let world = vmm_world(vmm_handle, required)?;
+    let caps = s9vm::detect().ok_or(SyscallError::NotSupported)?;
+    let request: VmmLinuxRequest = read_struct(req_ptr)?;
+    if request.abi_version != VMM_LINUX_ABI_VERSION || request.reserved != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if request.image_len == 0
+        || request.image_len > VMM_LINUX_IMAGE_MAX as u64
+        || request.cmdline_len > VMM_LINUX_CMDLINE_MAX as u64
+        || request.initrd_len > VMM_LINUX_INITRD_MAX as u64
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let out = UserSliceWrite::new(out_ptr, core::mem::size_of::<VmmLinuxInfo>())?;
+
+    let mut image = vec![0u8; request.image_len as usize];
+    let image_slice = UserSliceRead::new(request.image_ptr, image.len())?;
+    if image_slice.copy_to(&mut image) != image.len() {
+        return Err(SyscallError::Fault);
+    }
+    let mut cmdline = vec![0u8; request.cmdline_len as usize];
+    if !cmdline.is_empty() {
+        let slice = UserSliceRead::new(request.cmdline_ptr, cmdline.len())?;
+        if slice.copy_to(&mut cmdline) != cmdline.len() {
+            return Err(SyscallError::Fault);
+        }
+    }
+    let mut initrd = vec![0u8; request.initrd_len as usize];
+    if !initrd.is_empty() {
+        let slice = UserSliceRead::new(request.initrd_ptr, initrd.len())?;
+        if slice.copy_to(&mut initrd) != initrd.len() {
+            return Err(SyscallError::Fault);
+        }
+    }
+    let loaded = vm::load_linux_boot(
+        world,
+        &caps,
+        &image,
+        &cmdline,
+        if initrd.is_empty() {
+            None
+        } else {
+            Some(initrd.as_slice())
+        },
+    )
+    .map_err(map_vm_error)?;
+    let info = VmmLinuxInfo {
+        abi_version: VMM_LINUX_ABI_VERSION,
+        gdt_limit: loaded.gdt_limit,
+        entry: loaded.entry,
+        boot_params_gpa: loaded.boot_params_gpa,
+        gdt_gpa: loaded.gdt_gpa,
+        stack_top: loaded.stack_top,
+        cr3: loaded.cr3,
+        kernel_base: loaded.kernel_base,
+        kernel_end: loaded.kernel_end,
+        initrd_gpa: loaded.initrd_gpa,
+        span_min: loaded.span_min,
+        span_max: loaded.span_max,
     };
     write_struct_to(&out, 0, &info)?;
     Ok(0)

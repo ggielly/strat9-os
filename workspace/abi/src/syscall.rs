@@ -2421,6 +2421,25 @@ pub const SYS_VMM_DISK_BEGIN: usize = 608;
 /// or out-of-range span; `EFAULT` on an unreadable user buffer.
 pub const SYS_VMM_DISK_WRITE: usize = 609;
 
+/// Load a Linux `bzImage` (64-bit x86 boot protocol) into a world.
+///
+/// `arg1` = VMM capability handle (write capability required),
+/// `arg2` = pointer to a [`strat9_abi::vmm::VmmLinuxRequest`],
+/// `arg3` = pointer to a [`strat9_abi::vmm::VmmLinuxInfo`] filled by the
+/// kernel.
+///
+/// The kernel parses and validates the image, plans a 128 MiB guest RAM
+/// layout, maps the low boot objects, the `init_size` kernel window and the
+/// optional 2 MiB-aligned initrd, copies the protected-mode kernel, builds
+/// the zero page (`boot_params`) with its E820 map, the boot GDT, the command
+/// line and the guest identity page tables. Everything is transactional: a
+/// failure unmaps the ranges installed by the call and leaves the world
+/// intact. The world must be stopped (`EBUSY` otherwise). The image is limited
+/// to [`strat9_abi::vmm::VMM_LINUX_IMAGE_MAX`] (16 MiB), the command line to
+/// [`strat9_abi::vmm::VMM_LINUX_CMDLINE_MAX`] and the initrd to
+/// [`strat9_abi::vmm::VMM_LINUX_INITRD_MAX`] (16 MiB). Returns 0.
+pub const SYS_VMM_LOAD_LINUX: usize = 612;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2442,5 +2461,6 @@ mod tests {
         assert_eq!(SYS_VMM_DISPLAY_INPUT, 607);
         assert_eq!(SYS_VMM_DISK_BEGIN, 608);
         assert_eq!(SYS_VMM_DISK_WRITE, 609);
+        assert_eq!(SYS_VMM_LOAD_LINUX, 612);
     }
 }
