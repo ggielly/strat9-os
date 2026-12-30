@@ -88,7 +88,7 @@ class QemuS9vmTests(unittest.TestCase):
             Path("qemu-system-x86_64"), "tcg", "qemu64", iso, code, vars_copy, serial
         )
         self.assertEqual(args[0], "qemu-system-x86_64")
-        self.assertEqual(args[args.index("-accel") + 1], "tcg")
+        self.assertEqual(args[args.index("-accel") + 1], "tcg,tb-size=256")
         self.assertEqual(args[args.index("-cpu") + 1], "qemu64")
         self.assertEqual(args[args.index("-machine") + 1], "q35")
         self.assertEqual(args[args.index("-smp") + 1], "2")

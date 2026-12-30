@@ -234,11 +234,13 @@ def build_qemu_args(
     code: Path,
     vars_copy: Path,
     serial_log: Path,
+    mem: str = "2G",
 ) -> list[str]:
+    accel_arg = "tcg,tb-size=256" if accel == "tcg" else accel
     return [
         str(qemu),
         "-accel",
-        accel,
+        accel_arg,
         "-machine",
         "q35",
         "-cpu",
@@ -246,7 +248,7 @@ def build_qemu_args(
         "-smp",
         "2",
         "-m",
-        "2G",
+        mem,
         "-drive",
         f"if=pflash,format=raw,readonly=on,file={qemu_path(code)}",
         "-drive",
@@ -276,6 +278,7 @@ def run_gate(
     done_marker: str,
     serial_log: Path,
     qemu_log: Path,
+    mem: str = "2G",
 ) -> int:
     cleanup_path = None
     process = None
@@ -309,7 +312,9 @@ def run_gate(
         shutil.copyfile(vars_template, vars_copy)
         serial_log.write_bytes(b"")
         qemu_log_fh = qemu_log.open("wb")
-        args = build_qemu_args(qemu, accel, cpu, iso, code, vars_copy, serial_log)
+        args = build_qemu_args(
+            qemu, accel, cpu, iso, code, vars_copy, serial_log, mem
+        )
         print(
             f"==> Booting {iso} (QEMU, accel={accel}, cpu={cpu}, timeout={timeout}s)"
         )
@@ -440,6 +445,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=positive_int, default=180)
     parser.add_argument("--pass-marker", action="append", dest="pass_markers")
     parser.add_argument("--done-marker", default="")
+    parser.add_argument("--mem", default="2G")
     parser.add_argument(
         "--accel", choices=("auto", "kvm", "tcg"), default=None,
         help="KVM (nested VT-x), TCG (software, no VMX), or auto (default)",
@@ -482,6 +488,7 @@ def main(argv: list[str] | None = None) -> int:
             done_marker=args.done_marker,
             serial_log=SERIAL_LOG,
             qemu_log=QEMU_LOG,
+            mem=args.mem,
         )
     except GateError as exc:
         return environment_fail(str(exc))
