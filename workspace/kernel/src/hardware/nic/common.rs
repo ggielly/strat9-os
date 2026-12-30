@@ -49,24 +49,34 @@ use nic_buffers::{DmaAllocator, DmaRegion};
 #[derive(Clone)]
 pub struct KernelDma {
     domain: Option<Arc<Domain>>,
+    module: Option<&'static str>,
 }
 
 impl KernelDma {
     /// Untranslated allocator (boot-time default, tests).
     pub const fn new() -> Self {
-        Self { domain: None }
+        Self {
+            domain: None,
+            module: None,
+        }
     }
 
     /// Allocator bound to a device; only creates a domain when translation is
     /// actually enabled, so the boot path is unchanged.
     pub fn for_sbdf(sbdf: Sbdf) -> Self {
+        let module = crate::hardware::device::find_pci(sbdf.bus, sbdf.device, sbdf.function)
+            .and_then(|dev| dev.driver());
         if iommu::enabled() {
             Self {
                 domain: iommu::find_domain(sbdf)
                     .or_else(|| iommu::domain_for_owned(sbdf, None, iommu::FaultPolicy::Log).ok()),
+                module,
             }
         } else {
-            Self { domain: None }
+            Self {
+                domain: None,
+                module,
+            }
         }
     }
 
@@ -101,6 +111,14 @@ impl DmaAllocator for KernelDma {
         let phys = frame.start_address.as_u64();
         let virt = memory::phys_to_virt(phys) as *mut u8;
         let size = pages.checked_mul(4096).ok_or(nic_buffers::DmaAllocError)?;
+        if let Some(module) = self.module {
+            if !crate::hardware::module::charge_memory(module, size as u64) {
+                crate::sync::with_irqs_disabled(|token| {
+                    crate::memory::free_phys_contiguous(token, frame, order);
+                });
+                return Err(nic_buffers::DmaAllocError);
+            }
+        }
         let (iova, domain_id) = self.map(phys, size);
         Ok(DmaRegion {
             phys,
@@ -118,6 +136,9 @@ impl DmaAllocator for KernelDma {
     /// The caller must ensure that `region` was previously allocated by this
     /// allocator and has not already been freed.
     unsafe fn free_dma(&self, region: DmaRegion) {
+        if let Some(module) = self.module {
+            crate::hardware::module::release_memory(module, region.size as u64);
+        }
         if region.iova != 0 {
             // Prefer the region's own domain: the allocator handle used to
             // free may be a different short-lived instance.

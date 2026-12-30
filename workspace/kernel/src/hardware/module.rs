@@ -144,6 +144,26 @@ pub struct ModuleRecord {
 }
 
 static MODULES: Mutex<Vec<ModuleRecord>> = Mutex::new(Vec::new());
+static EXPORTS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+/// Register a kernel symbol exported to loadable modules.
+pub fn register_export(name: &'static str, addr: u64) {
+    let mut exports = EXPORTS.lock();
+    if let Some(existing) = exports.iter_mut().find(|(n, _)| *n == name) {
+        existing.1 = addr;
+    } else {
+        exports.push((name, addr));
+    }
+}
+
+/// Resolve a symbol exported by the kernel (or another loaded module).
+pub fn lookup_export(name: &str) -> Option<u64> {
+    EXPORTS
+        .lock()
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, addr)| *addr)
+}
 
 fn with_record<R>(name: &str, f: impl FnOnce(&mut ModuleRecord) -> R) -> Option<R> {
     let mut modules = MODULES.lock();
@@ -175,7 +195,7 @@ pub fn register_builtin(name: &'static str) -> Option<u16> {
         namespaces: Vec::new(),
         deps: Vec::new(),
         mem_used: 0,
-        mem_limit: 0,
+        mem_limit: 64 * 1024 * 1024,
     });
     Some(id)
 }
@@ -204,7 +224,7 @@ pub fn register_loadable(name: &'static str, image: &[u8]) -> Result<u16, Module
         namespaces: Vec::new(),
         deps: Vec::new(),
         mem_used: 0,
-        mem_limit: 0,
+        mem_limit: 64 * 1024 * 1024,
     });
     Ok(id)
 }
@@ -299,6 +319,14 @@ pub fn inc_resource(name: &str) -> bool {
 pub fn dec_resource(name: &str) -> bool {
     with_record(name, |m| {
         m.consumed = m.consumed.saturating_sub(1);
+        true
+    })
+    .unwrap_or(false)
+}
+
+pub fn mark_failed(name: &str) -> bool {
+    with_record(name, |m| {
+        m.state = ModuleState::Failed;
         true
     })
     .unwrap_or(false)
