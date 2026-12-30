@@ -49,6 +49,8 @@ emulated (plan §L0.3, V15).
   lot's barrier is green.
 - `MachineProfile::Direct` must stay unchanged except for L0 fixes.
 - Follow the barrier listed at the end of each lot in plan §5.
+- QEMU gate: `tools/scripts/qemu-s9vm.py` uses KVM + nested VT-x when available;
+  `--accel tcg` only proves boot, never VMX selftests.
 
 ## Validation (from repo root)
 

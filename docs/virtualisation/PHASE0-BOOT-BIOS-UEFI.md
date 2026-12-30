@@ -287,7 +287,7 @@ cargo make s9vm-iso
 cargo make test-s9vm-kvm
 ```
 
-Étendre `tools/scripts/qemu-s9vm-kvm.sh` d'un marqueur par lot : `[s9vm] seabios-boot PASS`, `[s9vm] linux-bios PASS`, `[s9vm] ovmf-boot PASS`. Script de téléchargement des ISO avec SHA-256, sur le modèle de `fetch-seabios.py`, sans commiter d'image.
+Étendre `tools/scripts/qemu-s9vm.py` d'un marqueur par lot : `[s9vm] seabios-boot PASS`, `[s9vm] linux-bios PASS`, `[s9vm] ovmf-boot PASS`. Le script lance QEMU via KVM+VT-x imbriqué quand `S9VM_REQUIRE_NESTED=1` ou `--accel kvm`, et accepte `--accel tcg` pour un démarrage sans VMX (les selftests VT-x échouent alors, c'est attendu). Script de téléchargement des ISO avec SHA-256, sur le modèle de `fetch-seabios.py`, sans commiter d'image.
 
 **Phase 0 terminée quand**, depuis l'API web et sans modifier l'invité : FreeDOS démarre en BIOS et reste 10 minutes au repos ; Alpine s'installe en BIOS et en UEFI, redémarre et s'éteint proprement ; un BSD atteint son installateur ; une VM au repos consomme moins de 2 % d'un cœur ; sur machine Intel et machine AMD.
 
