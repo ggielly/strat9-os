@@ -52,10 +52,81 @@ impl ModuleState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModuleImageInfo {
+    pub sections: u16,
+    pub symbols: u32,
+    pub text_size: u64,
+}
+
+/// Validate a relocatable ELF64/x86-64 kernel module image before any
+/// relocation or code execution. This is the trust boundary used by a future
+/// signed loader (`vmkload_mod` equivalent): it rejects truncated images,
+/// wrong architecture, non-`ET_REL` files and out-of-range section tables.
+///
+/// Signature verification is performed by the caller with
+/// `crate::crypto::verify_signature` before calling this function.
+pub fn validate_image(bytes: &[u8]) -> Result<ModuleImageInfo, &'static str> {
+    if bytes.len() < 64 {
+        return Err("truncated ELF header");
+    }
+    if &bytes[0..4] != b"\x7FELF" {
+        return Err("bad ELF magic");
+    }
+    if bytes[4] != 2 {
+        return Err("not ELF64");
+    }
+    if bytes[5] != 1 {
+        return Err("not little-endian");
+    }
+    let e_type = u16::from_le_bytes([bytes[16], bytes[17]]);
+    if e_type != 1 {
+        return Err("module must be ET_REL");
+    }
+    let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    if e_machine != 62 {
+        return Err("module must target x86-64");
+    }
+    let e_shoff = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+    let e_shentsize = u16::from_le_bytes([bytes[58], bytes[59]]);
+    let e_shnum = u16::from_le_bytes([bytes[60], bytes[61]]);
+    if e_shnum != 0 && e_shentsize < 64 {
+        return Err("bad section header size");
+    }
+    let table_end = e_shoff
+        .checked_add((e_shnum as u64).checked_mul(e_shentsize as u64).ok_or("section table overflow")?)
+        .ok_or("section table overflow")?;
+    if table_end > bytes.len() as u64 {
+        return Err("section table out of bounds");
+    }
+    let mut symbols = 0u32;
+    let mut text_size = 0u64;
+    for i in 0..e_shnum {
+        let off = (e_shoff + (i as u64) * (e_shentsize as u64)) as usize;
+        let sh_type = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+        let sh_size = u64::from_le_bytes(bytes[off + 32..off + 40].try_into().unwrap());
+        if sh_type == 2 {
+            if sh_size % 24 != 0 {
+                return Err("bad symbol table size");
+            }
+            symbols = (sh_size / 24) as u32;
+        }
+        if sh_type == 1 {
+            text_size = text_size.saturating_add(sh_size);
+        }
+    }
+    Ok(ModuleImageInfo {
+        sections: e_shnum,
+        symbols,
+        text_size,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModuleError {
     NotFound,
     Busy,
     NotUnloadable,
+    InvalidImage,
 }
 
 pub struct ModuleRecord {
@@ -66,6 +137,8 @@ pub struct ModuleRecord {
     pub consumed: u32,
     pub unloadable: bool,
     pub hooks: Vec<fn()>,
+    pub namespaces: Vec<(&'static str, u16)>,
+    pub deps: Vec<&'static str>,
 }
 
 static MODULES: Mutex<Vec<ModuleRecord>> = Mutex::new(Vec::new());
@@ -97,8 +170,60 @@ pub fn register_builtin(name: &'static str) -> Option<u16> {
         consumed: 0,
         unloadable: false,
         hooks: Vec::new(),
+        namespaces: Vec::new(),
+        deps: Vec::new(),
     });
     Some(id)
+}
+
+/// Register a loadable module after its image has been validated and its
+/// signature checked by the caller. The image itself is not executable yet;
+/// this records the module lifecycle so dependencies and unload can be tracked.
+pub fn register_loadable(name: &'static str, image: &[u8]) -> Result<u16, ModuleError> {
+    validate_image(image).map_err(|_| ModuleError::InvalidImage)?;
+    let mut modules = MODULES.lock();
+    if let Some(existing) = modules.iter().find(|m| m.name == name) {
+        return Ok(existing.id);
+    }
+    if modules.len() >= 255 {
+        return Err(ModuleError::InvalidImage);
+    }
+    let id = (modules.len() + 1) as u16;
+    modules.push(ModuleRecord {
+        id,
+        name,
+        state: ModuleState::Loaded,
+        refcount: 1,
+        consumed: 0,
+        unloadable: true,
+        hooks: Vec::new(),
+        namespaces: Vec::new(),
+        deps: Vec::new(),
+    });
+    Ok(id)
+}
+
+pub fn add_namespace(name: &str, namespace: &'static str, version: u16) -> bool {
+    with_record(name, |m| m.namespaces.push((namespace, version))).is_some()
+}
+
+/// Declare that `name` depends on `dep`: increments the dependency refcount so
+/// `unload(dep)` returns `Busy` until `name` is unloaded.
+pub fn add_dependency(name: &str, dep: &'static str) -> bool {
+    let mut modules = MODULES.lock();
+    if !modules.iter().any(|m| m.name == dep) {
+        return false;
+    }
+    let Some(rec) = modules.iter_mut().find(|m| m.name == name) else {
+        return false;
+    };
+    if !rec.deps.contains(&dep) {
+        rec.deps.push(dep);
+        if let Some(d) = modules.iter_mut().find(|m| m.name == dep) {
+            d.refcount = d.refcount.saturating_add(1);
+        }
+    }
+    true
 }
 
 pub fn id_of(name: &str) -> Option<u16> {
@@ -154,21 +279,35 @@ pub fn register_pre_unload(name: &str, hook: fn()) -> bool {
 /// check order mirrors ESXi (busy if refs/resources remain, then hooks).
 pub fn unload(name: &str) -> Result<(), ModuleError> {
     let mut modules = MODULES.lock();
-    let Some(record) = modules.iter_mut().find(|m| m.name == name) else {
-        return Err(ModuleError::NotFound);
-    };
-    if !record.unloadable {
-        return Err(ModuleError::NotUnloadable);
+    let idx = modules
+        .iter()
+        .position(|m| m.name == name)
+        .ok_or(ModuleError::NotFound)?;
+    {
+        let record = &mut modules[idx];
+        if !record.unloadable {
+            return Err(ModuleError::NotUnloadable);
+        }
+        if record.refcount > 0 || record.consumed > 0 {
+            return Err(ModuleError::Busy);
+        }
+        record.state = ModuleState::Unloading;
     }
-    if record.refcount > 0 || record.consumed > 0 {
-        return Err(ModuleError::Busy);
-    }
-    record.state = ModuleState::Unloading;
-    let hooks = record.hooks.clone();
+    let hooks = modules[idx].hooks.clone();
+    let deps = modules[idx].deps.clone();
+    drop(modules);
     for hook in hooks {
         hook();
     }
-    record.state = ModuleState::Unloaded;
+    let mut modules = MODULES.lock();
+    for dep in deps {
+        if let Some(d) = modules.iter_mut().find(|m| m.name == dep) {
+            d.refcount = d.refcount.saturating_sub(1);
+        }
+    }
+    if let Some(record) = modules.get_mut(idx) {
+        record.state = ModuleState::Unloaded;
+    }
     Ok(())
 }
 
