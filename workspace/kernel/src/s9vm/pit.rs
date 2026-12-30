@@ -290,15 +290,35 @@ pub struct Pit {
     channels: [Channel; CHANNELS],
     /// IRQ0 pulse raised by the last [`Pit::advance`] call.
     irq: bool,
+    /// Channel-0 expiries awaiting delivery after EOI, capped at 20.
+    pending: u8,
 }
 
 impl Pit {
+    /// Maximum queued channel-0 expiries.
+    pub const MAX_PENDING: u8 = 20;
+
     /// Creates an unprogrammed PIT: every channel reads 0 and never fires.
     pub fn new() -> Self {
         Self {
             channels: [Channel::new(); CHANNELS],
             irq: false,
+            pending: 0,
         }
+    }
+
+    /// Queued channel-0 expiries not yet raised as IRQ0.
+    pub fn pending_irqs(&self) -> u8 {
+        self.pending
+    }
+
+    /// Takes one queued expiry, if any.
+    pub fn take_pending_irq(&mut self) -> bool {
+        if self.pending == 0 {
+            return false;
+        }
+        self.pending -= 1;
+        true
     }
 
     /// Serialises all three channels and the IRQ level.
@@ -339,7 +359,7 @@ impl Pit {
             }
             out.push(u8::from(channel.latch_high));
         }
-        out.push(u8::from(self.irq));
+        out.push(u8::from(self.irq) | (self.pending << 1));
         out
     }
 
@@ -390,7 +410,8 @@ impl Pit {
             cursor += 1;
         }
         self.channels = channels;
-        self.irq = bytes[cursor] != 0;
+        self.irq = bytes[cursor] & 1 != 0;
+        self.pending = (bytes[cursor] >> 1).min(Self::MAX_PENDING);
         true
     }
 
@@ -467,14 +488,23 @@ impl Pit {
     /// keeps the pulse visible until the next call.
     pub fn advance(&mut self, bus_ticks: u64) -> bool {
         self.irq = false;
+        let mut fired0 = 0u64;
         for (index, chan) in self.channels.iter_mut().enumerate() {
             if !chan.programmed || !chan.running || chan.count == 0 {
                 continue;
             }
             let fired = chan.advance(bus_ticks);
-            if index == 0 && fired != 0 {
-                self.irq = true;
+            if index == 0 {
+                fired0 = fired;
             }
+        }
+        if fired0 != 0 {
+            self.irq = true;
+            let extra = (fired0 - 1).min(u64::from(Self::MAX_PENDING)) as u8;
+            self.pending = self
+                .pending
+                .saturating_add(extra)
+                .min(Self::MAX_PENDING);
         }
         self.irq
     }

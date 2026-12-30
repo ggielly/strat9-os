@@ -1742,6 +1742,7 @@ fn serve_port(
             // request deliverable: re-evaluate the cascade immediately so the
             // guest sees it without waiting for another device event.
             flush_pic(devices, apic);
+            deliver_pending_pit(devices, apic);
         } else {
             let Some(value) = devices.pic.read(access.port) else {
                 return false;
@@ -2121,6 +2122,7 @@ fn handle_msr_exit(
         devices
             .ioapic
             .eoi_to_apics(vector, core::slice::from_mut(apic));
+        deliver_pending_pit(devices, apic);
     }
     guest.set_rip(access.next_rip);
     Ok(true)
@@ -2567,6 +2569,12 @@ pub fn pulse_device_line(devices: &mut Devices, apic: &mut LocalApic, pin: usize
     set_device_line(devices, apic, pin, false);
 }
 
+fn deliver_pending_pit(devices: &mut Devices, apic: &mut LocalApic) {
+    if devices.pit.take_pending_irq() {
+        pulse_device_line(devices, apic, isa_gsi(pit::IRQ_LINE));
+    }
+}
+
 /// Applies one decoded memory access to a device page.
 fn serve_mmio(
     devices: &mut Devices,
@@ -2642,6 +2650,7 @@ fn write_mmio(
                 devices
                     .ioapic
                     .eoi_to_apics(vector, core::slice::from_mut(apic));
+                deliver_pending_pit(devices, apic);
             }
         }
         DevicePage::IoApic => {

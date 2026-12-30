@@ -243,3 +243,25 @@ fn huge_periodic_advance_is_constant_work_and_wraps_the_count() {
     assert_eq!(pit.read(CH0), 1);
     assert_eq!(pit.read(CH0), 0);
 }
+
+#[test]
+fn missed_ticks_are_queued_and_capped() {
+    let mut pit = Pit::new();
+    pit.write(CMD, 0x34);
+    write_count(&mut pit, CH0, 10);
+    assert!(pit.advance(35));
+    assert_eq!(pit.pending_irqs(), 2);
+    assert!(pit.take_pending_irq());
+    assert!(pit.take_pending_irq());
+    assert!(!pit.take_pending_irq());
+
+    let mut pit = Pit::new();
+    pit.write(CMD, 0x34);
+    write_count(&mut pit, CH0, 1);
+    assert!(pit.advance(1_000));
+    assert_eq!(pit.pending_irqs(), 20);
+    let snapshot = pit.snapshot_state();
+    let mut restored = Pit::new();
+    assert!(restored.restore_state(&snapshot));
+    assert_eq!(restored.pending_irqs(), 20);
+}
